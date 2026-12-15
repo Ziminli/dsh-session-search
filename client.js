@@ -225,13 +225,23 @@ window.__ModuleLoader__.load({
         const stored = {query: '', sessionIds: [], workspaceIds: [], includeSubagents: false, includeArchived: false, finalOnly: true, order: 'newest', matchCase: false, wholeWord: false, useRegex: false, fuzzy: 'off', view: 'timeline', timePreset: 'all', startDate: '', endDate: ''};
         const settingListeners = new Set();
         let settingsEpoch = 0;
+        // DSH's webServer answers route failures with non-JSON bodies (for
+        // example its own plain-text 401), and a crashed handler can close
+        // the stream with an empty body; surface the HTTP status instead of
+        // a bare JSON.parse "Unexpected end of input" style error.
+        async function readJson(response) {
+          const text = await response.text();
+          let value;
+          try {value = JSON.parse(text);} catch {throw new Error(`HTTP ${response.status} (${text.trim() ? 'non-JSON response' : 'empty response body'})`);}
+          if (!response.ok) throw new Error(value.error || `HTTP ${response.status}`);
+          return value;
+        }
         async function settingsApi(method = 'GET', searchMode, signal) {
           const response = await fetch(new URL('api/local-session-search-settings', document.baseURI), {
             method, credentials: 'same-origin', cache: 'no-store', signal,
             ...(method === 'POST' ? {headers: {'Content-Type': 'application/json'}, body: JSON.stringify({searchMode})} : {})
           });
-          const value = await response.json();
-          if (!response.ok) throw new Error(value.error || `HTTP ${response.status}`);
+          const value = await readJson(response);
           if (!['live', 'submit'].includes(value.searchMode)) throw new Error(t('settingsError'));
           return value;
         }
@@ -358,8 +368,7 @@ window.__ModuleLoader__.load({
           for (const [key, value] of Object.entries(input)) if (value !== undefined && value !== '') params.set(key, Array.isArray(value) ? JSON.stringify(value) : value);
           // Relative to the mounted application URL; signed same-origin cookie only.
           const response = await fetch(new URL(`api/local-session-search?${params}`, document.baseURI), {credentials: 'same-origin', cache: 'no-store', signal});
-          const value = await response.json();
-          if (!response.ok) throw new Error(value.error || `HTTP ${response.status}`);
+          const value = await readJson(response);
           return value;
         }
         // View-only intent: never saved to session events, storage, or the URL.
@@ -577,8 +586,7 @@ window.__ModuleLoader__.load({
                   headers: {'Content-Type': 'application/json'},
                   body: JSON.stringify({...active.spec, texts: snapshot.blocks.map(block => block.text)})
                 });
-                const value = await response.json();
-                if (!response.ok) throw new Error(value.error || `HTTP ${response.status}`);
+                const value = await readJson(response);
                 if (disposed || signal.aborted || current !== generation || highlightIntent !== active) return;
                 // A streaming block must not prevent stable messages being painted.
                 const valid = snapshot.blocks.map(block => block.nodes.every(part => container.contains(part.node) && part.node.data === part.text));

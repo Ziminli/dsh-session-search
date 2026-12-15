@@ -6,7 +6,7 @@ Search stored DeepSeek Harness (DSH) conversation text across all or selected wo
 
 See the bilingual [Changelog](<CHANGELOG.md>) for changes in every package version.
 
-An independent community plugin, not an official DSH package. **Package version: 1.4.2.**
+An independent community plugin, not an official DSH package. **Package version: 1.4.3.**
 
 ## Features
 
@@ -131,13 +131,13 @@ Search operates locally in the current DSH profile. It does not edit, resume, re
 
 ### HTTP route security
 
-Every HTTP route (`/api/local-session-search`, `/api/local-session-search-highlight`, `/api/local-session-search-settings`) opens its handler with the canonical DSH guard `const refused = ctx.connection.requestRejection(req)` — the same admission path DSH applies to its own `/api` bridge — and then requires an `owner` peer via `ctx.connection.admit()`:
+Every HTTP route (`/api/local-session-search`, `/api/local-session-search-highlight`, `/api/local-session-search-settings`) opens its handler with an owner guard that follows DSH's own admission path. On DSH 0.3.0-rc — where route admission moved into the webServer, which authenticates every request before dispatching and hands the admitted peer to the handler as its third argument — the guard trusts that admitted peer directly (non-owners still get `403`) and never re-authenticates. On DSH ≤ 0.2.x, whose handlers receive no peer argument, the guard stays version-portable: it runs the canonical `ctx.connection.requestRejection(req)` fence first, then a full `ctx.connection.admit(req)` owner check. In every mode the guard enforces:
 
 - DSH's Host/Origin fence refuses DNS-rebinding and cross-site requests (`403`).
 - A request must carry the host's signed browser-session cookie or a signed API credential; anonymous requests get `401`.
 - Authenticated non-owner peers get `403`.
 
-A web page open in your browser therefore cannot call these routes, and neither can any local process without the owner credential. The `401`/`403` paths are covered by the `signed-owner HTTP guard` test; this guard has shipped in every release since v1.0.0.
+A web page open in your browser therefore cannot call these routes, and neither can any local process without the owner credential. The `401`/`403` paths are covered by the `signed-owner HTTP guard` and `HTTP guard keeps working without requestRejection (DSH 0.3.0-rc admission)` tests; this guard has shipped in every release since v1.0.0. Any error inside a route body answers honest JSON `400`/`500` — a failing route can no longer masquerade as an empty response body — and appends the stack to `dsh-session-search-diag.log` in the OS temp directory (route + error only, never headers or cookies).
 
 Results can contain sensitive titles, IDs, paths, prompts, tool output and stored reasoning. **Agent-tool results may enter model context and be sent to the configured provider.** Queries may appear in request logs. Review results before sharing; never put private histories or credentials in issue reports.
 

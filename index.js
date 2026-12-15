@@ -1,3 +1,6 @@
+import {appendFileSync} from 'node:fs';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
 import {search, highlightText, createSessionCache} from './search.js';
 import {createSettingsOperation, readSettingsBody} from './settings.js';
 export {Config} from './settings.js';
@@ -18,6 +21,50 @@ async function readHighlightBody(req) {
   }
   try {return JSON.parse(Buffer.concat(chunks).toString('utf8'));} catch {throw new Error('Invalid highlight JSON');}
 }
+function sendJson(res, status, payload) {
+  if (res.destroyed) return;
+  res.writeHead(status);
+  res.end(JSON.stringify(payload));
+}
+// Route admission, portable across DSH generations. DSH 0.3.0-rc moved route
+// admission into the webServer itself: it authenticates before dispatching
+// (default policy 'required', anonymous callers never reach the handler) and
+// hands the admitted PeerScope to the handler as its third argument — so the
+// peer-first branch trusts that decision and never re-authenticates
+// (re-running admission manually was the empty-400 regression seen during
+// development: it ran outside any try/catch). Hosts that pass no peer
+// argument (DSH <= 0.2.x) keep the canonical 1.4.2 fence:
+// requestRejection(req) first, then a full admit(req) owner check. Every
+// branch is exception-safe: an admission error answers JSON 500 and logs
+// the stack to the OS temp diag file, never a bare socket reset (the
+// empty-400 symptom seen on 0.3.0-rc.2 during development).
+const DIAG_LOG = join(tmpdir(), 'dsh-session-search-diag.log');
+function writeDiag(route, error) {
+  try {appendFileSync(DIAG_LOG, `[${new Date().toISOString()}] ${route}: ${error && error.stack ? error.stack : String(error)}\n`);} catch {}
+}
+function guardOwner(ctx, req, res, peer) {
+  try {
+    if (peer !== undefined) {
+      if (peer.principal?.kind !== 'owner') {sendJson(res, 403, {error: 'Owner access required'}); return false;}
+      return true;
+    }
+    const refuse = typeof ctx.connection.requestRejection === 'function' ? ctx.connection.requestRejection(req) : undefined;
+    if (refuse !== undefined) {sendJson(res, refuse, {error: 'Authentication required'}); return false;}
+    if (typeof ctx.connection.admit === 'function') {
+      const admission = ctx.connection.admit(req);
+      if (!admission || !admission.peer) {
+        sendJson(res, admission && 'rejection' in admission ? admission.rejection : 401, {error: 'Authentication required'});
+        return false;
+      }
+      if (admission.peer.principal?.kind !== 'owner') {sendJson(res, 403, {error: 'Owner access required'}); return false;}
+    }
+    return true;
+  } catch (error) {
+    writeDiag('guardOwner', error);
+    sendJson(res, 500, {error: 'Route admission failed'});
+    return false;
+  }
+}
 export function apply(ctx, config) {
   // One cache for the plugin's lifetime: repeat content searches reuse the
   // projected documents of unchanged cold sessions instead of re-reading and
@@ -26,21 +73,19 @@ export function apply(ctx, config) {
   const operation = (input, signal) => search(ctx, input, signal, cache);
   const settings = createSettingsOperation(ctx, config);
   ctx.effect(() => ctx.provide('localSessionSearch', {search: operation, settings}));
-  ctx.effect(() => ctx.webServer.register({kind: 'exact', path: '/api/local-session-search-settings', async handler(req, res) {
-    res.setHeader('Cache-Control', 'no-store');
-    res.setHeader('Content-Type', 'application/json; charset=utf-8');
-    res.setHeader('X-Content-Type-Options', 'nosniff');
-    const refused = ctx.connection.requestRejection(req);
-    if (refused !== undefined) {res.writeHead(refused); res.end(JSON.stringify({error: 'Authentication required'})); return;}
-    const admission = ctx.connection.admit({headers: req.headers});
-    if (admission.peer.principal.kind !== 'owner') {res.writeHead(403); res.end(JSON.stringify({error: 'Owner access required'})); return;}
-    if (!['GET', 'POST'].includes(req.method)) {res.setHeader('Allow', 'GET, POST'); res.writeHead(405); res.end(JSON.stringify({error: 'GET or POST required'})); return;}
-    if (req.method === 'POST' && !/^application\/json(?:\s*;|$)/i.test(req.headers['content-type'] || '')) {res.writeHead(415); res.end(JSON.stringify({error: 'JSON content type required'})); return;}
+  ctx.effect(() => ctx.webServer.register({kind: 'exact', path: '/api/local-session-search-settings', async handler(req, res, peer) {
     try {
+      res.setHeader('Cache-Control', 'no-store');
+      res.setHeader('Content-Type', 'application/json; charset=utf-8');
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      if (!guardOwner(ctx, req, res, peer)) return;
+      if (!['GET', 'POST'].includes(req.method)) {res.setHeader('Allow', 'GET, POST'); res.writeHead(405); res.end(JSON.stringify({error: 'GET or POST required'})); return;}
+      if (req.method === 'POST' && !/^application\/json(?:\s*;|$)/i.test(req.headers['content-type'] || '')) {res.writeHead(415); res.end(JSON.stringify({error: 'JSON content type required'})); return;}
       const result = await settings(req.method === 'POST' ? await readSettingsBody(req) : undefined);
       if (!res.destroyed) {res.writeHead(200); res.end(JSON.stringify(result));}
     } catch (error) {
-      if (!res.destroyed) {res.writeHead(400); res.end(JSON.stringify({error: error instanceof Error ? error.message : String(error)}));}
+      writeDiag('/api/local-session-search-settings', error);
+      if (!res.destroyed && !res.headersSent) {res.writeHead(400); res.end(JSON.stringify({error: error instanceof Error ? error.message : String(error)}));}
     }
   }}));
   ctx.effect(() => ctx.tools.register({
@@ -51,43 +96,39 @@ export function apply(ctx, config) {
     isConcurrencySafe: input => input.searchMode === undefined,
     async execute(input) {return settings(input.searchMode === undefined ? undefined : input);}
   }));
-  ctx.effect(() => ctx.webServer.register({kind: 'exact', path: '/api/local-session-search-highlight', async handler(req, res) {
-    res.setHeader('Cache-Control', 'no-store');
-    res.setHeader('Content-Type', 'application/json; charset=utf-8');
-    res.setHeader('X-Content-Type-Options', 'nosniff');
-    const refused = ctx.connection.requestRejection(req);
-    if (refused !== undefined) {res.writeHead(refused); res.end(JSON.stringify({error: 'Authentication required'})); return;}
-    const admission = ctx.connection.admit({headers: req.headers});
-    if (admission.peer.principal.kind !== 'owner') {res.writeHead(403); res.end(JSON.stringify({error: 'Owner access required'})); return;}
-    if (req.method !== 'POST') {res.setHeader('Allow', 'POST'); res.writeHead(405); res.end(JSON.stringify({error: 'POST required'})); return;}
-    if (!/^application\/json(?:\s*;|$)/i.test(req.headers['content-type'] || '')) {res.writeHead(415); res.end(JSON.stringify({error: 'JSON content type required'})); return;}
+  ctx.effect(() => ctx.webServer.register({kind: 'exact', path: '/api/local-session-search-highlight', async handler(req, res, peer) {
     try {
+      res.setHeader('Cache-Control', 'no-store');
+      res.setHeader('Content-Type', 'application/json; charset=utf-8');
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      if (!guardOwner(ctx, req, res, peer)) return;
+      if (req.method !== 'POST') {res.setHeader('Allow', 'POST'); res.writeHead(405); res.end(JSON.stringify({error: 'POST required'})); return;}
+      if (!/^application\/json(?:\s*;|$)/i.test(req.headers['content-type'] || '')) {res.writeHead(415); res.end(JSON.stringify({error: 'JSON content type required'})); return;}
       const input = await readHighlightBody(req);
       if (res.destroyed) return;
       const result = highlightText(input);
       if (!res.destroyed) {res.writeHead(200); res.end(JSON.stringify(result));}
     } catch (error) {
-      if (!res.destroyed) {res.writeHead(400); res.end(JSON.stringify({error: error instanceof Error ? error.message : String(error), ...(error?.code ? {code: error.code} : {})}));}
+      writeDiag('/api/local-session-search-highlight', error);
+      if (!res.destroyed && !res.headersSent) {res.writeHead(400); res.end(JSON.stringify({error: error instanceof Error ? error.message : String(error), ...(error?.code ? {code: error.code} : {})}));}
     }
   }}));
-  ctx.effect(() => ctx.webServer.register({kind: 'exact', path: '/api/local-session-search', async handler(req, res) {
-    res.setHeader('Cache-Control', 'no-store');
-    res.setHeader('Content-Type', 'application/json; charset=utf-8');
-    res.setHeader('X-Content-Type-Options', 'nosniff');
-    const refused = ctx.connection.requestRejection(req);
-    if (refused !== undefined) {res.writeHead(refused); res.end(JSON.stringify({error: 'Authentication required'})); return;}
-    const admission = ctx.connection.admit({headers: req.headers});
-    if (admission.peer.principal.kind !== 'owner') {res.writeHead(403); res.end(JSON.stringify({error: 'Owner access required'})); return;}
-    if (req.method !== 'GET') {res.setHeader('Allow', 'GET'); res.writeHead(405); res.end(JSON.stringify({error: 'GET required'})); return;}
+  ctx.effect(() => ctx.webServer.register({kind: 'exact', path: '/api/local-session-search', async handler(req, res, peer) {
     const controller = new AbortController();
     const cancel = () => controller.abort();
     res.once('close', cancel);
     try {
+      res.setHeader('Cache-Control', 'no-store');
+      res.setHeader('Content-Type', 'application/json; charset=utf-8');
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      if (!guardOwner(ctx, req, res, peer)) return;
+      if (req.method !== 'GET') {res.setHeader('Allow', 'GET'); res.writeHead(405); res.end(JSON.stringify({error: 'GET required'})); return;}
       const url = new URL(req.url, 'http://localhost');
       const result = await operation(Object.fromEntries(url.searchParams), controller.signal);
       if (!res.destroyed) {res.writeHead(200); res.end(JSON.stringify(result));}
     } catch (error) {
-      if (!res.destroyed) {res.writeHead(400); res.end(JSON.stringify({error: error instanceof Error ? error.message : String(error), ...(error?.code ? {code: error.code} : {})}));}
+      writeDiag('/api/local-session-search', error);
+      if (!res.destroyed && !res.headersSent) {res.writeHead(400); res.end(JSON.stringify({error: error instanceof Error ? error.message : String(error), ...(error?.code ? {code: error.code} : {})}));}
     } finally {res.off('close', cancel);}
   }}));
   ctx.effect(() => ctx.tools.register({

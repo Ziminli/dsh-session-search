@@ -6,7 +6,7 @@
 
 每个插件包版本的改动见双语[更新日志](<CHANGELOG.md>)。
 
-本项目为独立社区插件，并非 DSH 官方插件。**插件包版本：1.4.2。**
+本项目为独立社区插件，并非 DSH 官方插件。**插件包版本：1.4.3。**
 
 ## 功能
 
@@ -129,13 +129,13 @@
 
 ### HTTP 路由安全
 
-每个 HTTP 路由（`/api/local-session-search`、`/api/local-session-search-highlight`、`/api/local-session-search-settings`）的处理函数都以 DSH 规范防护 `const refused = ctx.connection.requestRejection(req)` 开头 —— 与 DSH 自己的 `/api` 桥相同的准入检查 —— 再通过 `ctx.connection.admit()` 要求 `owner` 身份：
+每个 HTTP 路由（`/api/local-session-search`、`/api/local-session-search-highlight`、`/api/local-session-search-settings`）的处理函数都先执行跟随 DSH 自身准入路径的 owner 守卫。DSH 0.3.0-rc 中路由准入已移入 webServer（分发前先认证每个请求，并把准入结果作为第三个参数传给处理函数），守卫直接信任该准入结果（非 owner 仍得到 `403`），不再重复认证；DSH ≤ 0.2.x（处理函数不传 peer 参数）下守卫保持跨版本可移植：先执行规范防护 `ctx.connection.requestRejection(req)`，再完整 `ctx.connection.admit(req)` owner 检查。任何模式下守卫都保证：
 
 - DSH 的 Host/Origin 防栏拒绝 DNS 重绑定与跨站请求（`403`）。
 - 请求必须携带宿主签名的浏览器会话 Cookie 或签名 API 凭据；匿名请求得到 `401`。
 - 通过认证但非 owner 的对端得到 `403`。
 
-因此浏览器里打开的网页无法调用这些路由，没有所有者凭据的本地进程同样无法调用。`401`/`403` 路径由 `signed-owner HTTP guard` 测试覆盖；该防护自 v1.0.0 起随每个版本发布。
+因此浏览器里打开的网页无法调用这些路由，没有所有者凭据的本地进程同样无法调用。`401`/`403` 路径由 `signed-owner HTTP guard` 与 `HTTP guard keeps working without requestRejection (DSH 0.3.0-rc admission)` 测试覆盖；该防护自 v1.0.0 起随每个版本发布。路由体内的任何错误都会如实返回 JSON `400`/`500`——路由故障不再伪装成空响应体——并将堆栈追加到系统临时目录的 `dsh-session-search-diag.log`（仅记录路由与错误，绝不记录请求头或 Cookie）。
 
 结果可能包含敏感标题、ID、路径、提示词、工具输出和存储的推理。**代理工具结果可能进入模型上下文并发送给所配置的模型供应商。** 查询也可能出现在请求日志中。分享前请检查内容，不要在问题报告中上传私人历史或凭据。
 

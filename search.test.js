@@ -427,6 +427,14 @@ async function request(route, method = 'GET', url = '/api/local-session-search?q
   await route.handler({method, url, headers: {}}, res); return res;
 }
 const owner = {peer: {principal: {kind: 'owner'}}};
+// DSH 0.3.0-rc moved route admission into the webServer and removed
+// ctx.connection.requestRejection; routes must stay guarded through admit().
+function routeFixtureNoRejection(admission, services = fixture()) {
+  let route, tool, service;
+  apply({...services, effect: fn => fn(), provide: (_name, value) => {service = value; return () => {};}, connection: {admit: () => admission},
+    webServer: {register: value => {route = value; return () => {};}}, tools: {register: value => {tool = value; return () => {};}}});
+  return {route, tool, service};
+}
 test('signed-owner HTTP guard and tool/service share flags, defaults, results and schemas', async () => {
   for (const [admission, code] of [[{rejection: 401}, 401], [{peer: {principal: {kind: 'api'}}}, 403]]) assert.equal((await request(routeFixture(admission).route)).code, code);
   const {route, tool, service} = routeFixture(owner);
@@ -444,6 +452,15 @@ test('signed-owner HTTP guard and tool/service share flags, defaults, results an
   assert.deepEqual(tool.parameters.properties.action.enum, ['search', 'sessions', 'groups']);
   assert.match(tool.parameters.properties.action.description, /totalMatches/);
   assert.match(tool.parameters.properties.query.description, /search\/groups/);
+});
+test('HTTP guard keeps working without requestRejection (DSH 0.3.0-rc admission)', async () => {
+  for (const [admission, code] of [[{rejection: 401}, 401], [{rejection: 403}, 403], [{peer: {principal: {kind: 'api'}}}, 403]]) assert.equal((await request(routeFixtureNoRejection(admission).route)).code, code);
+  const {route, tool, service} = routeFixtureNoRejection(owner);
+  const res = await request(route);
+  assert.equal(res.code, 200); assert.equal(res.headers['Cache-Control'], 'no-store'); assert.equal(res.listenerCount('close'), 0);
+  const signal = new AbortController().signal;
+  assert.deepEqual(res.body, await tool.execute({query: 'needle'}, {signal}));
+  assert.deepEqual(res.body, await service.search({query: 'needle'}, signal));
 });
 test('HTTP and tool workspace scope agree for catalogs, search and groups and expose workspace schema', async () => {
   const f = fixture([row('a', 2), row('b', 1)], {a: [...turn(1), ...turn(2)], b: turn(3)}, [], [workspace('one', ['a']), workspace('two', ['b'])]);
