@@ -1,1 +1,1 @@
-{"meta":{"title":"Session Search","description":"Search stored DSH conversation text across all or selected workspaces and sessions, with exact, regular-expression, typo-tolerant or word-internal subsequence matching. Open with Ctrl+F or ⌘F."}}
+{"meta":{"title":"Session Search","description":"Search stored DSH conversation text across all or selected workspaces and sessions, with exact, regular-expression, typo-tolerant or word-internal subsequence matching. Ctrl+F or ⌘F opens an in-conversation find bar; Ctrl+Shift+F or ⌘⇧F opens the all-sessions panel."}}

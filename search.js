@@ -71,6 +71,22 @@ function compileMatchPattern(spec) {
 function matchDocumentList(documents, spec, maxSnippet, maxRanges, fullDocument, pattern) {
   const hits = [];
   let totalRanges = 0, truncated = false;
+  // Occurrence counting scans the WHOLE document, not just the snippet
+  // window, so a reply's hit can report "4 occurrences" while only the
+  // in-window ranges paint as highlights. It runs after the snippet loop and
+  // resets lastIndex itself, so it cannot disturb that loop's position.
+  const countAll = spec.countOccurrences ? text => {
+    pattern.lastIndex = 0;
+    let count = 0;
+    for (let match = pattern.exec(text); match; match = pattern.exec(text)) {
+      count++;
+      if (!match[0].length) {
+        if (pattern.lastIndex >= text.length) break;
+        pattern.lastIndex += text.codePointAt(pattern.lastIndex) > 0xffff ? 2 : 1;
+      }
+    }
+    return count;
+  } : undefined;
   for (const doc of documents) {
     if (fullDocument && totalRanges >= fullDocument.maxTotalRanges) {truncated = true; break;}
     const text = doc.text;
@@ -112,7 +128,8 @@ function matchDocumentList(documents, spec, maxSnippet, maxRanges, fullDocument,
       hits.push({index: doc.index, ranges, ...(rangesTruncated ? {rangesTruncated: true} : {})});
     } else hits.push({seq: doc.seq, time: doc.time, type: doc.type,
       snippet: prefix + text.slice(start, end) + (end < text.length ? '…' : ''), ranges,
-      ...(rangesTruncated ? {rangesTruncated: true} : {})});
+      ...(rangesTruncated ? {rangesTruncated: true} : {}),
+      ...(countAll ? {occurrences: countAll(text)} : {})});
   }
   return JSON.stringify(fullDocument ? {items: hits, ...(truncated ? {truncated: true} : {})} : hits);
 }
@@ -318,7 +335,7 @@ function compileMatchers(spec) {
     throw error;
   }
 }
-const matchingScript = new Script(`(${matchDocumentList.toString()})(documents, spec, maxSnippet, maxRanges, fullDocument, pattern)`, {filename: 'session-search-matcher-v1.8.vm.js'});
+const matchingScript = new Script(`(${matchDocumentList.toString()})(documents, spec, maxSnippet, maxRanges, fullDocument, pattern)`, {filename: 'session-search-matcher-v1.9.vm.js'});
 const fuzzyMatchingScript = new Script(`(${matchFuzzyDocumentList.toString()})(documents, spec, maxSnippet, maxRanges, fullDocument, fuzzy)`, {filename: 'session-search-fuzzy-v1.8.vm.js'});
 function matchDocuments(documents, spec, fullDocument, pattern, fuzzy) {
   try {
@@ -446,14 +463,18 @@ export async function search(services, input, signal = new AbortController().sig
   const {matchCase, wholeWord, useRegex, fuzzy} = matchOptions(input);
   const content = choice(input.content, 'final', ['final', 'all'], 'content mode');
   const order = choice(input.order, 'newest', ['newest', 'oldest'], 'result order');
-  const options = {includeSubagents, includeArchived, content, order, matchCase, wholeWord, useRegex, fuzzy};
+  // Occurrence counting powers the find bar's per-occurrence counter. It is
+  // exact-matcher only: a fuzzy hit's word edits have no well-defined count.
+  const countOccurrences = flag(input.countOccurrences, 'countOccurrences');
+  if (countOccurrences && (action !== 'search' || fuzzy !== 'off')) throw new Error('countOccurrences is only valid for exact (non-fuzzy) search actions.');
+  const options = {includeSubagents, includeArchived, content, order, matchCase, wholeWord, useRegex, fuzzy, countOccurrences};
   const query = action !== 'sessions' ? matchQuery(input.query, fuzzy) : undefined;
   const sessionIds = selection(input, 'sessionId', 'sessionIds', 1000);
   const workspaceIds = selection(input, 'workspaceId', 'workspaceIds', 200);
   const after = timestamp(input.after, 'after'), before = timestamp(input.before, 'before');
   if (after !== undefined && before !== undefined && after >= before) throw new Error('after must be less than before');
   const bounded = after !== undefined || before !== undefined;
-  const key = digest(['v1.8', action, query, sessionIds, workspaceIds, after, before, options]);
+  const key = digest(['v1.9', action, query, sessionIds, workspaceIds, after, before, options]);
   let cursor;
   if (input.cursor !== undefined) {
     try {
@@ -461,7 +482,7 @@ export async function search(services, input, signal = new AbortController().sig
       if (cursor.key !== key || !Number.isSafeInteger(cursor.offset) || cursor.offset < 0 || typeof cursor.version !== 'string') throw new Error();
     } catch {throw new Error('Invalid search cursor. Search again.');}
   }
-  const spec = {query, matchCase, wholeWord, useRegex, fuzzy};
+  const spec = {query, matchCase, wholeWord, useRegex, fuzzy, countOccurrences};
   // Compile the whole query (exact pattern plus fuzzy tables) once per
   // search, before any service reads and before any per-session VM run.
   // Sessions actions never match documents, so they skip compilation.
@@ -542,6 +563,9 @@ export async function search(services, input, signal = new AbortController().sig
   // Search retains every matching reply/event. Groups aggregate this complete
   // set BEFORE presentation pagination, never counts from a page of hits.
   items.sort((a, b) => (order === 'newest' ? b.time - a.time : a.time - b.time) || a.sessionId.localeCompare(b.sessionId) || (order === 'newest' ? b.seq - a.seq : a.seq - b.seq));
+  // The conversation-wide occurrence total, like `total`, covers the complete
+  // hit set BEFORE presentation pagination — never a page of hits.
+  const totalOccurrences = countOccurrences ? items.reduce((sum, item) => sum + Math.max(0, Number(item.occurrences) || 0), 0) : 0;
   // Bind group cursors to the full hits too: changing a non-extremal matching
   // reply must invalidate a page even when its group's count/time is unchanged.
   const exactMetadata = fuzzy === 'off' ? {} : {hasExactMatches};
@@ -570,6 +594,7 @@ export async function search(services, input, signal = new AbortController().sig
   if (offset > results.length) throw new Error('Invalid search cursor. Search again.');
   const end = offset + LIMIT;
   return {...scope, query, ...options, ...exactMetadata, items: results.slice(offset, end), total: results.length, scanned,
+    ...(countOccurrences ? {totalOccurrences} : {}),
     ...(scanTruncated ? {scanTruncated: true} : {}),
     ...(action === 'groups' ? {totalMatches: items.length} : {}),
     ...(warnings.length ? {warnings} : {}),

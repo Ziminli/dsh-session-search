@@ -588,3 +588,39 @@ test('fuzzy and exact queries return identical results with and without cache', 
     assert.deepEqual(cached.state.reads, ['a', 'b']);
   }
 });
+test('occurrence counting reports whole-document occurrences and a conversation-wide total', async () => {
+  // Three occurrences, two beyond the snippet window: ranges stay capped to
+  // the window while the count covers the whole reply, like a browser find bar.
+  const long = `needle ${'x'.repeat(500)} needle needle`;
+  const logs = {s: [event('turn/start', 4, {turn: 1}),
+    event('assistant/message', 5, {turn: 1, message: {content: [text(long)]}}),
+    event('turn/end', 6, {turn: 1, reason: {kind: 'completed'}})]};
+  const f = fixture([row('s', 20)], logs);
+  const counted = await search(f, {query: 'needle', sessionId: 's', countOccurrences: true});
+  assert.equal(counted.total, 1);
+  assert.equal(counted.totalOccurrences, 3);
+  assert.equal(counted.items[0].occurrences, 3);
+  assert.equal(counted.items[0].ranges.length, 1, 'Snippet ranges stay capped to the window; counting is whole-document');
+  // Without the flag the response keeps the exact pre-counting shape.
+  const plain = await search(f, {query: 'needle', sessionId: 's'});
+  assert.equal('occurrences' in plain.items[0], false);
+  assert.equal('totalOccurrences' in plain, false);
+  // Counting is exact-matcher only: fuzzy word edits have no well-defined
+  // occurrence count, and non-search actions never match documents.
+  await assert.rejects(search(f, {query: 'needle', sessionId: 's', countOccurrences: true, fuzzy: 'typo'}), /countOccurrences is only valid for exact/);
+  await assert.rejects(search(f, {action: 'groups', query: 'needle', sessionId: 's', countOccurrences: true}), /countOccurrences is only valid for exact/);
+  await assert.rejects(search(f, {query: 'needle', sessionId: 's', countOccurrences: 'maybe'}), /countOccurrences must be a boolean/);
+});
+test('occurrence totals cover the complete hit set across pages', async () => {
+  const logs = {s: Array.from({length: 41}, (_, i) => turn(i + 1)).flat()};
+  const f = fixture([row('s', 20)], logs);
+  const first = await search(f, {query: 'needle', sessionId: 's', countOccurrences: true});
+  assert.equal(first.total, 41);
+  assert.equal(first.totalOccurrences, 41);
+  assert.equal(first.items.length, 40);
+  assert.equal(first.items.every(item => item.occurrences === 1), true);
+  const rest = await search(f, {query: 'needle', sessionId: 's', countOccurrences: true, cursor: first.nextCursor});
+  assert.equal(rest.totalOccurrences, 41, 'The conversation-wide occurrence total, like total, never reports a page of hits');
+  assert.equal(rest.items.length, 1);
+  assert.equal(rest.nextCursor, undefined);
+});

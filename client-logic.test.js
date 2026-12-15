@@ -7,7 +7,7 @@ const source = readFileSync(new URL('./client.js', import.meta.url), 'utf8');
 const begin = source.indexOf('    function localDay(');
 const end = source.indexOf('    return {\n      inject:', begin);
 assert.ok(begin > 0 && end > begin);
-const {localDay, timeBounds, selectedChatNodeKeys, loadSelectedMessage} = Function(`${source.slice(begin, end)}; return {localDay, timeBounds, selectedChatNodeKeys, loadSelectedMessage};`)();
+const {localDay, timeBounds, selectedChatNodeKeys, loadSelectedMessage, stepFindOccurrence, occurrencePosition, findRequest, escalateFind} = Function(`${source.slice(begin, end)}; return {localDay, timeBounds, selectedChatNodeKeys, loadSelectedMessage, stepFindOccurrence, occurrencePosition, findRequest, escalateFind};`)();
 const settingsStart = source.indexOf('    function openPluginSettings(');
 assert.ok(settingsStart > 0 && settingsStart < begin);
 const openPluginSettings = Function(`${source.slice(settingsStart, begin)}; return openPluginSettings;`)();
@@ -189,4 +189,131 @@ test('custom inclusive end date advances a calendar day across daylight-saving t
   } finally {
     if (original === undefined) delete process.env.TZ; else process.env.TZ = original;
   }
+});
+
+test('occurrence stepping walks within messages, across messages, loads older pages and wraps both ways', () => {
+  // counts are per newest-first item: the oldest message (item 2) holds the
+  // occurrences at document positions 1-2, item 1 at 3, the newest (item 0)
+  // at 4-7. Up = older (position decreases), down = newer (increases).
+  const counts = [4, 1, 2];
+  assert.equal(stepFindOccurrence(0, 0, [], 1, false), null);
+  assert.deepEqual(stepFindOccurrence(0, 1, counts, 1, false), {index: 0, occurrence: 0}, 'Up steps to the earlier occurrence in the same message');
+  assert.deepEqual(stepFindOccurrence(0, 0, counts, 1, false), {index: 1, occurrence: 0}, "Up from a message's first occurrence lands on the older message's last");
+  assert.deepEqual(stepFindOccurrence(1, 0, counts, 1, false), {index: 2, occurrence: 1});
+  assert.deepEqual(stepFindOccurrence(2, 1, counts, 1, false), {index: 2, occurrence: 0});
+  assert.deepEqual(stepFindOccurrence(2, 0, counts, 1, true), {more: true}, 'Only stepping older past the loaded pages triggers loading more');
+  assert.deepEqual(stepFindOccurrence(2, 0, counts, 1, false), {index: 0, occurrence: 3}, "Up from the oldest wraps to the newest message's last occurrence");
+  assert.deepEqual(stepFindOccurrence(2, 0, counts, -1, false), {index: 2, occurrence: 1}, 'Down steps to the later occurrence in the same message');
+  assert.deepEqual(stepFindOccurrence(2, 1, counts, -1, false), {index: 1, occurrence: 0}, "Down from a message's last occurrence lands on the newer message's first");
+  assert.deepEqual(stepFindOccurrence(1, 0, counts, -1, false), {index: 0, occurrence: 0});
+  assert.deepEqual(stepFindOccurrence(0, 0, counts, -1, false), {index: 0, occurrence: 1});
+  assert.deepEqual(stepFindOccurrence(0, 3, counts, -1, false), {index: 2, occurrence: 0}, 'Down from the newest wraps to the oldest occurrence');
+  // Stale or out-of-range positions clamp to the first occurrence.
+  assert.deepEqual(stepFindOccurrence(9, 9, counts, 1, false), {index: 1, occurrence: 0}, 'An out-of-range position clamps to the first occurrence before stepping');
+  assert.deepEqual(stepFindOccurrence(-1, -3, counts, -1, false), {index: 0, occurrence: 1});
+});
+
+test('occurrence positions count every matching word in conversation order', () => {
+  // Newest message holds 4 occurrences, the older message 1, total 5.
+  const counts = [4, 1];
+  assert.equal(occurrencePosition(1, 0, counts, 5), 1, "The older message's only occurrence is document position 1");
+  assert.equal(occurrencePosition(0, 0, counts, 5), 2);
+  assert.equal(occurrencePosition(0, 3, counts, 5), 5);
+  // Unloaded older pages fill the gap between the loaded occurrences and the total.
+  assert.equal(occurrencePosition(1, 0, [2, 1], 8), 6);
+  assert.equal(occurrencePosition(0, 0, [2, 1], 8), 7);
+  assert.equal(occurrencePosition(0, 1, [2, 1], 8), 8);
+  // Pre-counting fallback (counts all 1, total = event total) reproduces the
+  // message-level position exactly: Math.max(1, total - index).
+  for (const index of [0, 1, 2]) assert.equal(occurrencePosition(index, 0, [1, 1, 1], 5), 5 - index);
+  assert.equal(occurrencePosition(0, 0, [], 0), 0);
+  assert.equal(occurrencePosition(9, 9, [2], 2), 1, 'Out-of-range input clamps to the first occurrence');
+});
+
+test('the find bar searches exactly one conversation, newest first, final replies only', () => {
+  assert.deepEqual(findRequest('conversation-7', {query: 'market', matchCase: true, wholeWord: false, useRegex: true}), {
+    action: 'search',
+    sessionIds: ['conversation-7'],
+    query: 'market',
+    matchCase: true,
+    wholeWord: false,
+    useRegex: true,
+    fuzzy: 'off',
+    countOccurrences: true,
+    includeSubagents: false,
+    content: 'final',
+    order: 'newest'
+  }, 'Newest first and final-only: the first jump lands in the rendered tail and matches model final replies, not tool/process or subagent text');
+  assert.equal(findRequest('conversation-7', {query: 'market', fuzzy: 'typo'}).fuzzy, 'typo', 'An explicit fuzzy mode travels with the bar query');
+  assert.equal(findRequest('conversation-7', {query: 'market', fuzzy: 'typo'}).countOccurrences, undefined, 'Occurrence counting is exact-mode only: fuzzy word edits have no well-defined count');
+});
+
+test('escalating the find bar hands the panel the same query and options, not the single-session scope', () => {
+  const stored = {query: 'previous', matchCase: false, wholeWord: true, useRegex: false, fuzzy: 'subsequence', sessionIds: ['one', 'two'], finalOnly: true, view: 'session', order: 'newest'};
+  const returned = escalateFind(stored, {query: 'market', matchCase: true, wholeWord: false, useRegex: true});
+  assert.equal(returned, stored, 'The stored state object itself is updated so the panel adopts the query');
+  assert.deepEqual(stored, {query: 'market', matchCase: true, wholeWord: false, useRegex: true, fuzzy: 'off', sessionIds: [], finalOnly: false, view: 'timeline', order: 'newest'}, 'Scope widens to all sessions in timeline view while the bar options (fuzzy has no bar toggle) replace the old ones and unrelated filters survive');
+});
+
+test('Ctrl+Shift+F always opens the panel while Ctrl+F opens the find bar', () => {
+  const shortcut = source.slice(source.indexOf('          const keydown = event => {'), source.indexOf('          window.addEventListener(\'keydown\', keydown);'));
+  assert.doesNotMatch(shortcut, /!event\.shiftKey/, 'Shift must not be filtered out before the F-key branch');
+  assert.match(shortcut, /if \(event\.shiftKey\) \{ctx\.layout\.selectPanel\(PANEL\); focus\(\);\}/);
+  assert.match(shortcut, /else openFind\(\);/);
+});
+
+test('the find bar is adopted by the mounted conversation shell, never a guessed session', () => {
+  const adoption = source.slice(source.indexOf('        function HighlightedConversation('), source.indexOf('        function FindBar('));
+  assert.match(adoption, /if \(intent\.mode === 'find' && intent\.sessionId == null\) \{/);
+  assert.match(adoption, /const sessionKey = intent\?\.sessionId \?\? null;/);
+  assert.match(adoption, /ctx\.sessions\.retain\(sessionKey, \{source: 'gateway'\}\)/, 'Retaining and releasing the session is keyed by the session, not by the find intent');
+  assert.match(source, /if \(adopted \|\| highlightIntent !== pending\) return;\s*setHighlightIntent\(null\);/, 'An unadopted find intent falls back to opening the panel');
+  assert.match(source, /\}, 600\);/);
+});
+
+test('opening the find bar wins the focus race against the remounted Chat composer', () => {
+  const bar = source.slice(source.indexOf('        function FindBar('), source.indexOf('        function ConversationHighlights('));
+  assert.match(bar, /findFocusListeners\.add\(refocus\);\s*refocus\(\);/);
+  assert.match(bar, /const timer = setTimeout\(refocus, 0\);/, 'A post-commit re-assert beats the composer autofocus that runs after the mount effect');
+  assert.match(bar, /const frame = requestAnimationFrame\(refocus\);/);
+  assert.match(bar, /clearTimeout\(timer\); cancelAnimationFrame\(frame\);/);
+});
+
+test('the find bar commits only fresh jumps, skips IME composition and never remounts on stepping', () => {
+  const bar = source.slice(source.indexOf('        function FindBar('), source.indexOf('        function ConversationHighlights('));
+  assert.match(bar, /committed\.current === draftKey && active\.seq === seq/);
+  assert.match(bar, /const seq = stepped \? hit\.seq : null;/, 'While only typing the committed intent has no seq, so the scan paints without jumping');
+  assert.match(bar, /if \(!stepped\) \{setIndex\(0\); setOccurrence\(0\); setStepped\(true\);\}/, 'The first Enter jumps to the newest match instead of stepping past it');
+  assert.match(bar, /React\.useEffect\(\(\) => \{setIndex\(0\); setStepped\(false\); setOccurrence\(0\);\}, \[draftKey\]\)/, 'A new draft resets stepping so typing never auto-jumps');
+  assert.match(bar, /\.\.\.\(seq != null \? \{occurrence: place\} : \{\}\)/, 'Only a committed jump carries an occurrence; a typing intent stays occurrence-free');
+  assert.match(bar, /event\.nativeEvent\.isComposing \|\| event\.nativeEvent\.keyCode === 229/);
+  assert.match(source, /const find = intent\?\.mode === 'find' && intent\.sessionId === sessionId;/);
+});
+
+test('Enter and the arrow buttons follow the common find-bar direction convention', () => {
+  const bar = source.slice(source.indexOf('        function FindBar('), source.indexOf('        function ConversationHighlights('));
+  assert.match(bar, /step\(event\.shiftKey \? 1 : -1\)/, 'Enter steps down the conversation to the next (newer) match; Shift+Enter steps up to earlier ones');
+  assert.match(bar, /findPrevious'\), 'aria-label': t\('findPrevious'\), disabled: !matches\.length, onClick: \(\) => step\(1\)\}, '↑'\)/, 'The up arrow steps up to earlier matches');
+  assert.match(bar, /findNext'\), 'aria-label': t\('findNext'\), disabled: !matches\.length, onClick: \(\) => step\(-1\)\}, '↓'\)/, 'The down arrow steps down to newer matches');
+  assert.match(bar, /occurrencePosition\(index, occurrence, occurrenceCounts, occurrenceAll\)/, 'The counter reports the occurrence position in conversation order, like a browser find bar');
+  assert.match(bar, /if \(next\.more\) \{more\(\); return;\}/, 'Only stepping older (up) past the loaded occurrences triggers loading more');
+});
+
+test('the paint scan spends the budget on the matched rows, in view while typing', () => {
+  const highlights = source.slice(source.indexOf('        function ConversationHighlights('), source.indexOf('        function openHighlightedConversation('));
+  assert.match(highlights, /const matched = matchRows\(\);/);
+  assert.match(highlights, /Number\.isSafeInteger\(active\.seq\) \? \[\.\.\.visibleRows, \.\.\.\(matched \|\| \[container\]\)\] :/);
+  assert.match(highlights, /matched \? matched\.filter\(row => \{const rect = row\.getBoundingClientRect\(\); return rect\.bottom > 0 && rect\.top < window\.innerHeight;\}\) :/, 'While only typing the bar paints the matched rows in view, never look-alike text in tool bodies');
+  assert.match(highlights, /rect\.bottom > 0 && rect\.top < window\.innerHeight/);
+  assert.match(highlights, /if \(!matchSeqs\) return null;/, 'Panel jumps pass no match list and keep the whole-transcript scope');
+  assert.match(highlights, /\}, \[active, root, sessionId, matchSeqs\]\);/, 'A newly arrived result page re-runs the scan so matches paint once they load');
+  assert.match(source, /paint !== t\('highlightEmpty'\)/, 'The count line already covers the no-match case; no contradictory paint note');
+  const bar = source.slice(source.indexOf('        function FindBar('), source.indexOf('        function ConversationHighlights('));
+  assert.match(bar, /const matchSeqs = React\.useMemo\(\(\) => matchSeqKey \? matchSeqKey\.split\(','\)\.map\(Number\) : \[\], \[matchSeqKey\]\);/, 'The result page seqs flow into the highlight scope, memoized on a stable key');
+  assert.match(bar, /h\(ConversationHighlights, \{sessionId, useChat, onStatus: setPaint, matchSeqs\}\)/);
+  assert.match(highlights, /const targets = \[\];/, 'Ranges inside the target rows are collected in document order');
+  assert.match(highlights, /registry\.set\('dss-conversation-match-current', current\)/, 'The committed occurrence paints as the current match over the shared yellow background');
+  assert.match(highlights, /Number\.isSafeInteger\(active\.occurrence\) \? active\.occurrence : 0/, 'Panel jump intents without an occurrence treat the first range as current');
+  assert.match(highlights, /const clearPaint = \(\) => \{registry\.delete\('dss-conversation-match'\); registry\.delete\('dss-conversation-match-current'\);\};/);
+  assert.match(source, /highlights\?\.delete\('dss-conversation-match'\); window\.CSS\?\.highlights\?\.delete\('dss-conversation-match-current'\);/, 'The escape cleanup clears both highlight layers');
 });

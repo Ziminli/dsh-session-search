@@ -6,7 +6,7 @@ window.__ModuleLoader__.load({
     const PANEL = 'local-session-search';
     const NS = 'local-session-search';
     const en = {
-      title: 'Session Search', intro: 'Find text in your conversation history.', all: 'All sessions', scope: 'Search scope',
+      title: 'Session Search', intro: 'Find text across conversations. Ctrl+F opens the in-conversation find bar; Ctrl+Shift+F opens this panel.', all: 'All sessions', scope: 'Search scope',
       placeholder: 'Search conversation text…', search: 'Search', clear: 'Clear', close: 'Back to conversation',
       settings: 'Settings', openSettings: 'Open Session Search settings', settingsUnavailable: 'Plugin settings navigation is unavailable. Open Plugins → Session Search instead.',
       loading: 'Searching…', empty: 'No matches found. Try different text or broaden your scope.',
@@ -16,14 +16,14 @@ window.__ModuleLoader__.load({
       pending: 'No matches in this batch. Load more to search the remaining sessions.', partial: 'Some sessions could not be read. Results may be incomplete.',
       within: 'Search this session', retry: 'Retry', catalogError: 'Could not load the session list.',
       results: 'Results', sessionFilter: 'Filter session names or IDs…', choose: 'Choose a session',
-      shortcut: 'Ctrl+F / ⌘F', event: 'Event', stale: 'If history changed, search again to refresh the results.',
+      shortcut: 'Ctrl+Shift+F / ⌘⇧F', event: 'Event', stale: 'If history changed, search again to refresh the results.',
       sessions: 'sessions', loadingSessions: 'Loading sessions…', unavailable: 'Selected session',
       matching: 'Choose literal, case-sensitive, whole-word or regular-expression matching.',
       includeSubagents: 'Include subagent conversations', subagent: 'Subagent', conversations: 'Conversations', subagents: 'Subagent conversations',
       pickerHint: 'One entry per conversation, shown by its session title. Forked conversations stay separate.'
     };
     const zh = {
-      title: '会话搜索', intro: '在历史对话中查找文本。', all: '所有会话', scope: '搜索范围',
+      title: '会话搜索', intro: '跨会话查找文本。Ctrl+F 打开会话内查找栏；Ctrl+Shift+F 打开本面板。', all: '所有会话', scope: '搜索范围',
       placeholder: '搜索对话文本…', search: '搜索', clear: '清空', close: '返回对话',
       settings: '设置', openSettings: '打开会话搜索设置', settingsUnavailable: '暂时无法打开插件设置，请从“插件 → 会话搜索”进入。',
       loading: '正在搜索…', empty: '没有匹配结果。请尝试其他文本或扩大搜索范围。',
@@ -33,7 +33,7 @@ window.__ModuleLoader__.load({
       pending: '本批会话中没有匹配。请加载更多以搜索其余会话。', partial: '部分会话无法读取，结果可能不完整。',
       within: '搜索此会话', retry: '重试', catalogError: '无法加载会话列表。',
       results: '结果', sessionFilter: '筛选会话名称或 ID…', choose: '选择会话',
-      shortcut: 'Ctrl+F / ⌘F', event: '事件', stale: '如果历史记录已变化，请重新搜索以刷新结果。',
+      shortcut: 'Ctrl+Shift+F / ⌘⇧F', event: '事件', stale: '如果历史记录已变化，请重新搜索以刷新结果。',
       sessions: '个会话', loadingSessions: '正在加载会话…', unavailable: '所选会话',
       matching: '支持字面文本、区分大小写、全字和正则表达式匹配。',
       includeSubagents: '包含子代理对话', subagent: '子代理', conversations: '对话', subagents: '子代理对话',
@@ -121,6 +121,18 @@ window.__ModuleLoader__.load({
       highlightLimited: '显示高亮已达上限（20 万字符 / 500 文本块 / 2,048 处标记）。优先处理所选消息；搜索结果并未减少。',
       highlightTargetHidden: '所选事件已加载，但文本处于折叠状态或未在聊天视图中显示。请展开对应轮次、推理或工具结果。',
       highlightJumpFailed: '无法加载所选消息。请返回搜索后重试。'
+    });
+    Object.assign(en, {
+      findBarLabel: 'Find in conversation', findPlaceholder: 'Find in this conversation…', findOpen: 'Opening conversation find…',
+      findNext: 'Next match — down the conversation, newer (Enter)', findPrevious: 'Previous match — up the conversation, earlier (Shift+Enter)', findEmpty: 'No matches in this session',
+      findAllShort: 'All sessions', findAll: 'Search all sessions (Ctrl+Shift+F / ⌘⇧F)',
+      findMore: 'More matches are not loaded yet. Press Enter again after loading.'
+    });
+    Object.assign(zh, {
+      findBarLabel: '会话内查找', findPlaceholder: '在当前会话中查找…', findOpen: '正在打开会话内查找…',
+      findNext: '下一个匹配：向下（更新，回车）', findPrevious: '上一个匹配：向上（更早，Shift+回车）', findEmpty: '当前会话没有匹配',
+      findAllShort: '全部会话', findAll: '搜索全部会话（Ctrl+Shift+F / ⌘⇧F）',
+      findMore: '仍有匹配未加载；加载后再次按回车继续。'
     });
     const css = `
     .dss-page{box-sizing:border-box;display:flex;flex-direction:column;height:100%;min-height:0;width:100%;background:var(--dsw-alias-bg-base);color:var(--dsw-alias-label-primary);font-size:14px;line-height:1.5;container-type:inline-size}
@@ -215,6 +227,80 @@ window.__ModuleLoader__.load({
       if (!isCurrent()) return false;
       if (Number.isSafeInteger(intent.seq)) await reference.binding.session.loadThrough(intent.seq);
       return isCurrent();
+    }
+    // Find-bar helpers: occurrence stepping, positioning, request shaping and
+    // panel escalation. The bar's matches arrive newest-first, each carrying
+    // `occurrences` (the server's whole-document count, at least 1), so
+    // stepping is occurrence-level, like a browser find bar.
+    function stepFindOccurrence(index, occurrence, counts, direction, nextCursor) {
+      const length = counts.length;
+      if (!length) return null;
+      let i = Number.isSafeInteger(index) && index >= 0 && index < length ? index : 0;
+      let k = Number.isSafeInteger(occurrence) && occurrence >= 0 && occurrence < counts[i] ? occurrence : 0;
+      if (direction > 0) {
+        // Older (visually up): the previous occurrence within this message,
+        // else the last occurrence of the previous (older) message.
+        if (k > 0) return {index: i, occurrence: k - 1};
+        while (i < length - 1) {
+          i++;
+          if (counts[i] >= 1) return {index: i, occurrence: counts[i] - 1};
+        }
+        // Past the oldest loaded message: load the next older page if any.
+        if (nextCursor) return {more: true};
+        // All loaded: wrap to the newest message's last occurrence.
+        return {index: 0, occurrence: counts[0] - 1};
+      }
+      // Newer (visually down): the next occurrence within this message, else
+      // the first occurrence of the next (newer) message; past the newest
+      // wrap to the oldest message's first occurrence.
+      if (k < counts[i] - 1) return {index: i, occurrence: k + 1};
+      while (i > 0) {
+        i--;
+        if (counts[i] >= 1) return {index: i, occurrence: 0};
+      }
+      return {index: length - 1, occurrence: 0};
+    }
+    // 1-based document-order position of an occurrence. `counts` is per item
+    // (newest-first) and `total` the conversation-wide occurrence total; the
+    // unloaded older pages fill the gap between the loaded occurrences and
+    // the total. With a pre-counting response (counts all 1, total = event
+    // total) this reproduces the message-level position exactly.
+    function occurrencePosition(index, occurrence, counts, total) {
+      const length = counts.length;
+      if (!length) return 0;
+      let loaded = 0;
+      for (const value of counts) loaded += value;
+      const i = Number.isSafeInteger(index) && index >= 0 && index < length ? index : 0;
+      let older = Math.max(0, (Number.isFinite(total) ? total : loaded) - loaded);
+      for (let j = length - 1; j > i; j--) older += counts[j];
+      return older + (Number.isSafeInteger(occurrence) && occurrence >= 0 && occurrence < counts[i] ? occurrence : 0) + 1;
+    }
+    function findRequest(sessionId, spec) {
+      return {action: 'search', sessionIds: [sessionId], query: spec.query, matchCase: Boolean(spec.matchCase),
+        wholeWord: Boolean(spec.wholeWord), useRegex: Boolean(spec.useRegex), fuzzy: spec.fuzzy || 'off',
+        // Occurrence counting powers the bar's per-occurrence counter and
+        // stepping; fuzzy word edits have no well-defined occurrence count,
+        // so it is requested only for the exact mode the bar always uses.
+        ...((spec.fuzzy || 'off') === 'off' ? {countOccurrences: true} : {}),
+        // The bar searches what is being read: the final model replies of
+        // THIS conversation only — no subagent sessions, no user inputs, no
+        // tool/process/reasoning text. The All-sessions button escalates to
+        // the full-content panel search.
+        includeSubagents: false, content: 'final', order: 'newest'};
+    }
+    // Escalation keeps the query and match options but widens the scope to all
+    // sessions with all content, so anything the bar skipped (user inputs,
+    // tool/process text, subagents) becomes searchable in the panel.
+    function escalateFind(stored, spec) {
+      stored.query = spec.query;
+      stored.matchCase = Boolean(spec.matchCase);
+      stored.wholeWord = Boolean(spec.wholeWord);
+      stored.useRegex = Boolean(spec.useRegex);
+      stored.fuzzy = spec.fuzzy || 'off';
+      stored.sessionIds = [];
+      stored.finalOnly = false;
+      stored.view = 'timeline';
+      return stored;
     }
     return {
       inject: ['slots', 'layout', 'locale', 'uiWorkspace', 'sessions'],
@@ -355,10 +441,15 @@ window.__ModuleLoader__.load({
         const focus = () => {for (const fn of focusListeners) fn();};
         ctx.effect(() => {
           const keydown = event => {
-            if (!(event.ctrlKey || event.metaKey) || event.altKey || event.shiftKey || event.key.toLowerCase() !== 'f' || event.isComposing || event.repeat) return;
-            try {ctx.layout.selectPanel(PANEL);} catch {return;}
+            if (!(event.ctrlKey || event.metaKey) || event.altKey || event.key.toLowerCase() !== 'f' || event.isComposing || event.repeat) return;
+            // Ctrl+F searches the conversation being viewed; Ctrl+Shift+F
+            // always opens the all-sessions panel, mirroring the editor-find
+            // versus global-search split.
+            try {
+              if (event.shiftKey) {ctx.layout.selectPanel(PANEL); focus();}
+              else openFind();
+            } catch {return;}
             event.preventDefault();
-            focus();
           };
           window.addEventListener('keydown', keydown);
           return () => window.removeEventListener('keydown', keydown);
@@ -408,12 +499,36 @@ window.__ModuleLoader__.load({
             event.preventDefault(); event.stopPropagation(); clearHighlights();
           };
           window.addEventListener('keydown', escape, true);
-          return () => {window.removeEventListener('keydown', escape, true); setHighlightIntent(null); window.CSS?.highlights?.delete('dss-conversation-match');};
+          return () => {window.removeEventListener('keydown', escape, true); setHighlightIntent(null);
+            window.CSS?.highlights?.delete('dss-conversation-match'); window.CSS?.highlights?.delete('dss-conversation-match-current');};
         });
+        // The in-conversation find bar. Ctrl+F injects an unresolved find
+        // intent; the mounted Conversation shell adopts it for the session it
+        // is scoped to, so no hidden "selected session" API is needed. When
+        // nothing adopts (no conversation is visible), a short timer falls
+        // back to the all-sessions panel.
+        const findFocusListeners = new Set();
+        const focusFind = () => {for (const fn of findFocusListeners) fn();};
+        function openFind() {
+          if (highlightIntent?.mode === 'find' && highlightIntent.sessionId != null) {focusFind(); return;}
+          const pending = {mode: 'find', sessionId: null, seq: null,
+            spec: {query: '', matchCase: Boolean(stored.matchCase), wholeWord: Boolean(stored.wholeWord), useRegex: Boolean(stored.useRegex), fuzzy: 'off'}};
+          setHighlightIntent(pending);
+          let adopted = false;
+          const mark = () => {adopted = true;};
+          highlightListeners.add(mark);
+          ctx.timer.timeout(() => {
+            highlightListeners.delete(mark);
+            if (adopted || highlightIntent !== pending) return;
+            setHighlightIntent(null);
+            try {ctx.layout.selectPanel(PANEL); focus();} catch {}
+          }, 600);
+        }
         const HighlightRoot = React.createContext(null);
         const highlightCss = `
           .dss-conversation-root{display:flex;flex-direction:column;flex:1 1 auto;min-width:0;min-height:0;height:100%;position:relative}
           .dss-conversation-root *::highlight(dss-conversation-match){background:var(--dsw-alias-state-warn-primary);color:var(--dss-mark-ink,var(--dsw-alias-bg-base));text-decoration:none}
+          .dss-conversation-root *::highlight(dss-conversation-match-current){background:#ff9632;color:#111;text-decoration:none}
           .dss-highlight-header{display:flex;align-items:center;gap:12px;flex-wrap:wrap;flex-shrink:0;padding:12px 18px;border-bottom:1px solid var(--dsw-alias-border-l1);color:var(--dsw-alias-label-primary);background:var(--dsw-alias-bg-base)}
           .dss-highlight-header>strong{flex:1;min-width:120px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
           .dss-highlight-header>button{font:inherit;cursor:pointer;padding:5px 9px;border:1px solid var(--dsw-alias-border-l2);border-radius:6px;background:var(--dsw-alias-bg-layer-1);color:var(--dsw-alias-label-primary)}
@@ -423,6 +538,21 @@ window.__ModuleLoader__.load({
           .dss-conversation-highlight-control button{font:inherit;cursor:pointer;padding:3px 7px;border:1px solid var(--dsw-alias-border-l2);border-radius:6px;background:var(--dsw-alias-bg-layer-1);color:var(--dsw-alias-label-primary)}
           .dss-conversation-highlight-control button:hover{background:var(--dsw-alias-bg-layer-2)}
           .dss-conversation-highlight-control button:focus-visible{outline:2px solid var(--dsw-alias-brand-primary);outline-offset:2px}
+          .dss-find-bar{position:absolute;top:10px;right:16px;z-index:30;display:flex;align-items:center;gap:5px;flex-wrap:wrap;max-width:min(680px,calc(100% - 32px));padding:7px 9px;border:1px solid var(--dsw-alias-border-l2);border-radius:11px;background:var(--dsw-alias-bg-layer-1);color:var(--dsw-alias-label-primary);box-shadow:0 8px 26px rgba(0,0,0,.25);font-size:13px}
+          .dss-find-bar input{flex:1 1 170px;min-width:130px;max-width:100%;font:inherit;padding:6px 9px;border:1px solid var(--dsw-alias-border-l2);border-radius:7px;background:var(--dsw-alias-bg-base);color:var(--dsw-alias-label-primary)}
+          .dss-find-bar input:focus-visible{outline:2px solid var(--dsw-alias-brand-primary);outline-offset:1px}
+          .dss-find-bar button{font:inherit;cursor:pointer;display:inline-flex;align-items:center;justify-content:center;min-width:27px;min-height:27px;padding:3px 8px;border:1px solid var(--dsw-alias-border-l2);border-radius:7px;background:var(--dsw-alias-bg-base);color:var(--dsw-alias-label-primary)}
+          .dss-find-bar button:hover{background:var(--dsw-alias-bg-layer-2)}
+          .dss-find-bar button:disabled{opacity:.45;cursor:default}
+          .dss-find-bar button:focus-visible{outline:2px solid var(--dsw-alias-brand-primary);outline-offset:1px}
+          .dss-find-count{flex-shrink:0;min-width:58px;text-align:center;font-variant-numeric:tabular-nums;font-size:12px;color:var(--dsw-alias-label-secondary);white-space:nowrap}
+          .dss-find-modes{display:flex;gap:2px;flex-shrink:0}
+          .dss-find-bar .dss-mode{font-family:monospace;min-width:27px;padding:3px 4px;border-color:transparent;background:transparent;color:var(--dsw-alias-label-secondary)}
+          .dss-find-bar .dss-mode[aria-pressed="true"]{border-color:var(--dsw-alias-brand-primary);color:var(--dsw-alias-brand-primary);background:var(--dsw-alias-bg-layer-2)}
+          .dss-find-bar .dss-mode-word{text-decoration:underline;text-underline-offset:3px}
+          .dss-find-close{font-size:16px;padding:3px 6px}
+          .dss-find-status{flex-basis:100%;font-size:11px;line-height:1.5;color:var(--dsw-alias-label-secondary);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+          .dss-jump-error{flex-shrink:0;margin:0;padding:10px 16px;border-bottom:1px solid var(--dsw-alias-border-l1);color:var(--dsw-alias-state-error-primary);background:var(--dsw-alias-bg-base);font-size:12px;overflow-wrap:anywhere}
         `;
         // A temporary native Conversation shell owns only its unique child.
         // Retain history through the selected event and release on exit.
@@ -436,6 +566,12 @@ window.__ModuleLoader__.load({
             // requested Session has appeared, navigating away restores the shell
             // even if the renderer remounts this component for another Session.
             if (!intent || intent !== highlightIntent) return;
+            // An unresolved Ctrl+F find intent is adopted by whichever
+            // conversation scope is mounted — that is the session being read.
+            if (intent.mode === 'find' && intent.sessionId == null) {
+              if (sessionId != null) {observedHighlightIntent = intent; setHighlightIntent({...intent, sessionId});}
+              return;
+            }
             if (sessionId === intent.sessionId) observedHighlightIntent = intent;
             else if (observedHighlightIntent === intent) setHighlightIntent(null);
           }, [sessionId, intent]);
@@ -443,43 +579,183 @@ window.__ModuleLoader__.load({
             highlightPanelMounted = true;
             return () => {highlightPanelMounted = false;};
           }, []);
+          const sessionKey = intent?.sessionId ?? null;
           React.useEffect(() => {
-            setOpened(null); setError('');
-            if (!intent) return;
-            let cancelled = false, reference;
+            // Retain once per session while the shell is mounted; jumps within
+            // the same session reuse the reference instead of tearing down the
+            // conversation view.
+            if (sessionKey == null) return;
+            let reference;
             try {
-              reference = ctx.sessions.retain(intent.sessionId, {source: 'gateway'});
-              // Chat's latest page alone may not contain the selected event.
-              loadSelectedMessage(reference, intent, () => !cancelled && highlightIntent === intent).then(current => {
-                if (current) setOpened({intent, reference});
-              }).catch(failure => {if (!cancelled && highlightIntent === intent) setError(`${t('highlightJumpFailed')} ${failure.message}`);});
+              reference = ctx.sessions.retain(sessionKey, {source: 'gateway'});
+              setOpened({sessionId: sessionKey, reference});
             } catch (failure) {setError(failure.message);}
-            return () => {cancelled = true; reference?.release();};
-          }, [intent]);
-          return opened?.intent === intent && intent?.sessionId === sessionId ? h(SessionProvider, {session: opened.reference}, renderSlot('session-search.highlight.body', {})) :
+            return () => {
+              reference?.release();
+              setOpened(old => old?.sessionId === sessionKey ? null : old);
+            };
+          }, [sessionKey]);
+          React.useEffect(() => {
+            setError('');
+            if (!intent || !opened || opened.sessionId !== intent.sessionId) return;
+            let cancelled = false;
+            // Chat's latest page alone may not contain the selected event.
+            loadSelectedMessage(opened.reference, intent, () => !cancelled && highlightIntent === intent)
+              .catch(failure => {if (!cancelled && highlightIntent === intent) setError(`${t('highlightJumpFailed')} ${failure.message}`);});
+            return () => {cancelled = true;};
+          }, [intent, opened]);
+          return opened && intent && opened.sessionId === intent.sessionId ? h(React.Fragment, null,
+              error && h('div', {className: 'dss-jump-error', role: 'alert'}, error),
+              h(SessionProvider, {session: opened.reference}, renderSlot('session-search.highlight.body', {}))) :
             h('div', {className: 'dss-page'}, h('style', null, css),
-              h('p', {role: error ? 'alert' : 'status'}, error || t('highlighting')),
+              h('p', {role: error ? 'alert' : 'status'}, error || t(intent?.mode === 'find' ? 'findOpen' : 'highlighting')),
               h('button', {type: 'button', onClick: clearHighlights}, t('close')));
         }
         function HighlightedConversationBody({sessionId, renderFactorySlot, useSessions, useChat}) {
           const root = useHighlightContrast();
           const title = useSessions(snapshot => snapshot.byId[sessionId]?.title);
+          const intent = React.useSyncExternalStore(fn => {highlightListeners.add(fn); return () => highlightListeners.delete(fn);}, () => highlightIntent);
+          const find = intent?.mode === 'find' && intent.sessionId === sessionId;
           return h(HighlightRoot.Provider, {value: root}, h('div', {ref: root, className: 'dss-conversation-root'},
             h('style', null, highlightCss),
-            h('header', {className: 'dss-highlight-header', 'data-dss-highlight-ui': ''},
+            find ? h(FindBar, {sessionId, useChat}) : h('header', {className: 'dss-highlight-header', 'data-dss-highlight-ui': ''},
               h('strong', {title: title || sessionId}, title || t('untitled')),
               h(ConversationHighlights, {sessionId, useChat}),
               h('button', {type: 'button', onClick: clearHighlights}, t('close'))),
             renderFactorySlot('conversation.content', {variant: 'embedded', phase: 'active', hero: false})));
         }
+        // A VS Code-style floating find bar over the conversation. Search is
+        // live and scoped to this conversation's final model replies: typing
+        // only paints what is already rendered, Enter/↓ jumps to the newest
+        // match and then walks to older ones, Shift+Enter/↑ walks to newer
+        // ones, and one button escalates the query to the all-sessions panel.
+        function FindBar({sessionId, useChat}) {
+          React.useSyncExternalStore(fn => ctx.locale.subscribe(fn), () => ctx.locale.getSnapshot());
+          const intent = React.useSyncExternalStore(fn => {highlightListeners.add(fn); return () => highlightListeners.delete(fn);}, () => highlightIntent);
+          const active = intent?.mode === 'find' && intent.sessionId === sessionId ? intent : null;
+          const [query, setQuery] = React.useState(active?.spec?.query || '');
+          const [modes, setModes] = React.useState({matchCase: Boolean(active?.spec?.matchCase), wholeWord: Boolean(active?.spec?.wholeWord), useRegex: Boolean(active?.spec?.useRegex)});
+          const [index, setIndex] = React.useState(0);
+          const [stepped, setStepped] = React.useState(false);
+          const [occurrence, setOccurrence] = React.useState(0);
+          const [paint, setPaint] = React.useState('');
+          const committed = React.useRef(null);
+          const input = React.useRef(null);
+          const draft = React.useMemo(() => ({query, fuzzy: 'off', matchCase: modes.matchCase, wholeWord: modes.wholeWord, useRegex: modes.useRegex}), [query, modes]);
+          const draftKey = JSON.stringify(draft);
+          const draftRef = React.useRef(draft);
+          draftRef.current = draft;
+          const result = usePaged(findRequest(sessionId, draft), Boolean(query.trim()), 'find', 200);
+          const {page, busy, error, more} = result;
+          const matches = page?.items || [];
+          const total = page ? Number(page.total) : 0;
+          const matchSeqKey = matches.map(match => Number(match.seq)).filter(Number.isSafeInteger).join(',');
+          const matchSeqs = React.useMemo(() => matchSeqKey ? matchSeqKey.split(',').map(Number) : [], [matchSeqKey]);
+          // Occurrence data rides the fetched page: each match carries the
+          // server's whole-document occurrence count and the page a
+          // conversation-wide total. A pre-counting response leaves them
+          // absent, every count falls back to 1 and the counter reproduces
+          // the message-level semantics exactly.
+          const occurrenceCounts = React.useMemo(() => matches.map(match => Math.max(1, Number(match.occurrences) || 1)), [matches]);
+          const occurrenceAll = React.useMemo(() => {
+            let loaded = 0;
+            for (const value of occurrenceCounts) loaded += value;
+            const reported = page ? Number(page.totalOccurrences) : 0;
+            return reported >= loaded && reported > 0 ? reported : (total || loaded);
+          }, [occurrenceCounts, page, total]);
+          React.useEffect(() => {setIndex(0); setStepped(false); setOccurrence(0);}, [draftKey]);
+          React.useEffect(() => {
+            const refocus = () => {input.current?.focus(); input.current?.select();};
+            findFocusListeners.add(refocus);
+            refocus();
+            // Opening the bar remounts the Chat inside the shell, and its
+            // composer autofocuses after this effect. A post-commit re-assert
+            // wins that focus race so typing lands in the find bar.
+            const timer = setTimeout(refocus, 0);
+            const frame = requestAnimationFrame(refocus);
+            return () => {findFocusListeners.delete(refocus); clearTimeout(timer); cancelAnimationFrame(frame);};
+          }, [sessionId]);
+          // Commit the query, then the selected match: the intent change
+          // drives history loading and the highlight scan/scroll exactly like
+          // a search-result jump. While the user is only typing (has not
+          // stepped yet) commit seq null so the scan paints every rendered
+          // occurrence without moving the view; the first Enter jumps.
+          React.useEffect(() => {
+            if (!active) return;
+            if (!query.trim()) {
+              if (committed.current !== draftKey) {committed.current = draftKey; setHighlightIntent({mode: 'find', sessionId, seq: null, spec: draftRef.current});}
+              return;
+            }
+            const hit = matches[index];
+            if (!hit) return;
+            const seq = stepped ? hit.seq : null;
+            const place = stepped ? Math.min(Math.max(occurrence, 0), Math.max(1, Number(hit.occurrences) || 1) - 1) : 0;
+            if (committed.current === draftKey && active.seq === seq && (seq == null || active.occurrence === place)) return;
+            committed.current = draftKey;
+            setHighlightIntent({mode: 'find', sessionId, seq, spec: draftRef.current, ...(seq != null ? {occurrence: place} : {})});
+          }, [index, occurrence, matches, draftKey, active, stepped]);
+          // Directions are in list terms: the list is newest-first, so +1
+          // steps to an older match (visually up the conversation) and -1
+          // to a newer one (visually down, toward the latest messages).
+          // Only stepping older can run past the loaded pages.
+          const step = direction => {
+            if (!matches.length) return;
+            if (!stepped) {setIndex(0); setOccurrence(0); setStepped(true);}
+            else {
+              // Stepping is occurrence-level: within a message first, then to
+              // the adjacent message, so a reply with four matches is four
+              // steps, like a browser find bar.
+              const next = stepFindOccurrence(index, occurrence, occurrenceCounts, direction, Boolean(page?.nextCursor));
+              if (!next) return;
+              if (next.more) {more(); return;}
+              setIndex(next.index); setOccurrence(next.occurrence);
+            }
+            input.current?.focus();
+          };
+          const escalate = () => {
+            escalateFind(stored, draftRef.current);
+            clearHighlights();
+            try {ctx.layout.selectPanel(PANEL); focus();} catch {}
+          };
+          const count = !query.trim() ? '' : busy || !page ? t('loading') :
+            !matches.length ? (page.nextCursor ? t('loading') : t('findEmpty')) :
+            // Position in conversation order (oldest = 1), occurrence-level,
+            // like a browser find bar: every matching word is one step.
+            stepped ? `${occurrencePosition(index, occurrence, occurrenceCounts, occurrenceAll)}/${occurrenceAll}${page.nextCursor ? '+' : ''}` :
+            `${occurrenceAll}${page.nextCursor ? '+' : ''}`;
+          // The count line already covers the no-match case; only surface
+          // actionable paint warnings (limits, zero-width, failures) here.
+          const paintNote = !query.trim() ? '' : paint && paint !== t('highlightReady') && paint !== t('highlighting') && paint !== t('highlightEmpty') ? paint : '';
+          return h('div', {className: 'dss-find-bar', 'data-dss-highlight-ui': '', role: 'search', 'aria-label': t('findBarLabel')},
+            h('input', {ref: input, type: 'search', value: query, maxLength: 1024, placeholder: t('findPlaceholder'), 'aria-label': t('findBarLabel'),
+              onKeyDown: event => {
+                if (event.key !== 'Enter' || event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
+                event.preventDefault();
+                // Common find-bar convention: Enter steps to the next match
+                // down the conversation (newer), Shift+Enter up to earlier.
+                step(event.shiftKey ? 1 : -1);
+              },
+              onChange: event => setQuery(event.target.value)}),
+            h('span', {className: 'dss-find-count', 'aria-live': 'polite', title: page?.nextCursor ? t('findMore') : undefined}, count),
+            h('span', {className: 'dss-find-modes', role: 'group', 'aria-label': t('searchModes')},
+              ...[['matchCase', 'Aa'], ['wholeWord', 'ab'], ['useRegex', '.*']].map(([name, label]) =>
+                h('button', {key: name, type: 'button', className: `dss-mode${name === 'wholeWord' ? ' dss-mode-word' : ''}`, title: t(name), 'aria-label': t(name),
+                  'aria-pressed': Boolean(modes[name]), onClick: () => setModes(old => ({...old, [name]: !old[name]}))}, label))),
+            h('button', {type: 'button', title: t('findPrevious'), 'aria-label': t('findPrevious'), disabled: !matches.length, onClick: () => step(1)}, '↑'),
+            h('button', {type: 'button', title: t('findNext'), 'aria-label': t('findNext'), disabled: !matches.length, onClick: () => step(-1)}, '↓'),
+            h('button', {type: 'button', title: t('findAll'), 'aria-label': t('findAll'), onClick: escalate}, t('findAllShort')),
+            h('button', {type: 'button', className: 'dss-find-close', title: t('clearHighlights'), 'aria-label': t('clearHighlights'), onClick: clearHighlights}, '×'),
+            (error || paintNote) && h('span', {className: 'dss-find-status', role: error ? 'alert' : 'status'}, error || paintNote),
+            h(ConversationHighlights, {sessionId, useChat, onStatus: setPaint, matchSeqs}));
+        }
         // Read only our owned subtree; CSS Custom Highlights paint DOM Ranges
         // without inserting mark tags into React's tree or changing saved text.
-        function collectHighlightBlocks(root, priorityRoots = []) {
+        function collectHighlightBlocks(scopes, root) {
           const excluded = 'script,style,textarea,input,select,button,header,nav,form,[contenteditable]:not([contenteditable="false"]),[role="textbox"],[role="dialog"],[data-dss-highlight-ui]';
           const groups = [], seen = new Set();
           let total = 0, visited = 0, truncated = false;
-          // Spend the bounded budget on the clicked message before earlier history.
-          for (const scope of [...priorityRoots, root]) {
+          // Spend the bounded budget on the caller's priority scopes first.
+          for (const scope of scopes) {
             if (truncated) break;
             const walker = document.createTreeWalker(scope, NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT);
             let node, previousBlock;
@@ -515,7 +791,7 @@ window.__ModuleLoader__.load({
           range.setStart(first.node, start - first.start); range.setEnd(last.node, end - last.start);
           return range;
         }
-        function ConversationHighlights({sessionId, useChat}) {
+        function ConversationHighlights({sessionId, useChat, onStatus, matchSeqs}) {
           const chat = useChat(snapshot => snapshot);
           const chatRef = React.useRef(chat); chatRef.current = chat;
           React.useSyncExternalStore(fn => ctx.locale.subscribe(fn), () => ctx.locale.getSnapshot());
@@ -543,6 +819,17 @@ window.__ModuleLoader__.load({
               // guess at a different message.
               return [...container.querySelectorAll('[data-chat-node-key]')].filter(row => keys.has(row.getAttribute('data-chat-node-key')));
             };
+            // Find mode passes the current result page's event seqs: paint
+            // only rows the search actually matched, so the bar's final-only
+            // matches never paint look-alike text in tool bodies or user
+            // inputs. Panel jumps pass no list and keep the whole transcript.
+            const matchRows = () => {
+              if (!matchSeqs) return null;
+              if (!matchSeqs.length) return [];
+              const keys = new Set();
+              for (const seq of matchSeqs) for (const key of selectedChatNodeKeys(chatRef.current, seq)) keys.add(key);
+              return [...container.querySelectorAll('[data-chat-node-key]')].filter(row => keys.has(row.getAttribute('data-chat-node-key')));
+            };
             const scrollRange = range => {
               if (landed || userMoved || !range.getClientRects().length) return;
               let viewport = range.startContainer.parentElement, scrolled = false;
@@ -559,7 +846,7 @@ window.__ModuleLoader__.load({
               }
               if (scrolled) landed = true;
             };
-            const clearPaint = () => registry.delete('dss-conversation-match');
+            const clearPaint = () => {registry.delete('dss-conversation-match'); registry.delete('dss-conversation-match-current');};
             // Throttle, rather than trailing debounce: streaming must not postpone
             // painting the settled messages forever. Keep old valid ranges meantime.
             const schedule = () => {
@@ -570,6 +857,7 @@ window.__ModuleLoader__.load({
               const current = ++generation;
               controller?.abort(); controller = new AbortController();
               const signal = controller.signal;
+              if (!String(active.spec.query || '').trim()) {clearPaint(); setStatus({intent: active, key: 'highlightEmpty'}); return;}
               setStatus({intent: active, key: 'highlighting'});
               try {
                 const rows = targetRows();
@@ -580,7 +868,15 @@ window.__ModuleLoader__.load({
                   // Let viewport-bound Chat content reveal after the row scroll.
                   schedule();
                 }
-                const snapshot = collectHighlightBlocks(container, visibleRows);
+                // With a selected match the budget goes to its row first and
+                // then the matched rows (panel jumps without a match list
+                // keep the whole loaded transcript). While only typing (no
+                // committed match yet) scan the matched rows currently in
+                // view, like an editor find bar painting the visible page.
+                const matched = matchRows();
+                const snapshot = collectHighlightBlocks(Number.isSafeInteger(active.seq) ? [...visibleRows, ...(matched || [container])] :
+                  matched ? matched.filter(row => {const rect = row.getBoundingClientRect(); return rect.bottom > 0 && rect.top < window.innerHeight;}) :
+                  [...container.querySelectorAll('[data-chat-node-key]')].filter(row => {const rect = row.getBoundingClientRect(); return rect.bottom > 0 && rect.top < window.innerHeight;}), container);
                 const response = await fetch(new URL('api/local-session-search-highlight', document.baseURI), {
                   method: 'POST', credentials: 'same-origin', cache: 'no-store', signal,
                   headers: {'Content-Type': 'application/json'},
@@ -592,7 +888,8 @@ window.__ModuleLoader__.load({
                 const valid = snapshot.blocks.map(block => block.nodes.every(part => container.contains(part.node) && part.node.data === part.text));
                 if (valid.some(value => !value)) schedule();
                 const highlight = new window.Highlight();
-                let count = 0, zeroWidth = false, selectedRange = null;
+                let count = 0, zeroWidth = false;
+                const targets = [];
                 for (const item of value.items || []) {
                   const block = snapshot.blocks[item.index]; if (!block || !valid[item.index]) continue;
                   for (const selected of item.ranges || []) {
@@ -601,12 +898,23 @@ window.__ModuleLoader__.load({
                     const range = domHighlightRange(block, selected.start, selected.end, container);
                     if (range) {
                       highlight.add(range); count++;
-                      if (!selectedRange && rows.some(row => row.contains(range.startContainer))) selectedRange = range;
+                      if (rows.some(row => row.contains(range.startContainer))) targets.push(range);
                     }
                   }
                 }
                 registry.set('dss-conversation-match', highlight);
-                if (selectedRange) scrollRange(selectedRange);
+                // The committed occurrence steps through the target rows'
+                // ranges in document order and paints as the current match
+                // (orange) over the shared yellow background, like a browser
+                // find bar. Intents without an occurrence (panel jumps)
+                // treat it as the first range, as before.
+                const selectedRange = targets.length ? targets[Math.min(Math.max(Number.isSafeInteger(active.occurrence) ? active.occurrence : 0, 0), targets.length - 1)] : null;
+                if (selectedRange) {
+                  const current = new window.Highlight(selectedRange);
+                  current.priority = 1;
+                  registry.set('dss-conversation-match-current', current);
+                  scrollRange(selectedRange);
+                } else registry.delete('dss-conversation-match-current');
                 const limited = snapshot.truncated || value.truncated || count >= 2048 || value.items?.some(item => item.rangesTruncated);
                 setStatus({intent: active, key: Number.isSafeInteger(active.seq) && !selectedRange && !landed ? 'highlightTargetHidden' : limited ? 'highlightLimited' : zeroWidth ? 'highlightZeroWidth' : count ? 'highlightReady' : 'highlightEmpty', limited});
               } catch (error) {
@@ -626,9 +934,16 @@ window.__ModuleLoader__.load({
               container.removeEventListener('wheel', stopJump); container.removeEventListener('touchstart', stopJump);
               container.removeEventListener('pointerdown', stopJump); container.removeEventListener('keydown', stopKeyJump);
             };
-          }, [active, root, sessionId]);
-          if (!active) return null;
+          }, [active, root, sessionId, matchSeqs]);
           const message = status.intent === active ? `${t(status.key)}${status.limited && status.key !== 'highlightLimited' ? ` ${t('highlightLimited')}` : ''}` : t('highlighting');
+          // In the find bar the status chip is replaced by forwarding the
+          // localized paint status to the bar's status line.
+          React.useEffect(() => {
+            if (!onStatus) return;
+            onStatus(active ? message : '');
+            return () => {onStatus('');};
+          }, [message, active, onStatus]);
+          if (!active || onStatus) return null;
           return h('div', {'data-dss-highlight-ui': '', className: 'dss-conversation-highlight-control', role: 'status', title: `${message}${status.error ? ` ${status.error}` : ''}`},
             h('span', null, `${t('conversationHighlights')}: ${active.spec.query} — ${message}${status.intent === active && status.error ? ` ${status.error}` : ''}`),
             h('button', {type: 'button', title: t('clearHighlights'), 'aria-label': t('clearHighlights'), onClick: clearHighlights}, '×'));
