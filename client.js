@@ -126,13 +126,13 @@ window.__ModuleLoader__.load({
       findBarLabel: 'Find in conversation', findPlaceholder: 'Find in this conversation…', findOpen: 'Opening conversation find…',
       findNext: 'Next match — down the conversation, newer (Enter)', findPrevious: 'Previous match — up the conversation, earlier (Shift+Enter)', findEmpty: 'No matches in this session',
       findAllShort: 'All sessions', findAll: 'Search all sessions (Ctrl+Shift+F / ⌘⇧F)',
-      findMore: 'More matches are not loaded yet. Press Enter again after loading.'
+      findMore: 'More matches are loading; your Enter press continues automatically once they arrive.'
     });
     Object.assign(zh, {
       findBarLabel: '会话内查找', findPlaceholder: '在当前会话中查找…', findOpen: '正在打开会话内查找…',
       findNext: '下一个匹配：向下（更新，回车）', findPrevious: '上一个匹配：向上（更早，Shift+回车）', findEmpty: '当前会话没有匹配',
       findAllShort: '全部会话', findAll: '搜索全部会话（Ctrl+Shift+F / ⌘⇧F）',
-      findMore: '仍有匹配未加载；加载后再次按回车继续。'
+      findMore: '更多匹配正在加载；加载完成后回车将自动继续。'
     });
     const css = `
     .dss-page{box-sizing:border-box;display:flex;flex-direction:column;height:100%;min-height:0;width:100%;background:var(--dsw-alias-bg-base);color:var(--dsw-alias-label-primary);font-size:14px;line-height:1.5;container-type:inline-size}
@@ -282,15 +282,15 @@ window.__ModuleLoader__.load({
         // stepping; fuzzy word edits have no well-defined occurrence count,
         // so it is requested only for the exact mode the bar always uses.
         ...((spec.fuzzy || 'off') === 'off' ? {countOccurrences: true} : {}),
-        // The bar searches what is being read: the final model replies of
-        // THIS conversation only — no subagent sessions, no user inputs, no
-        // tool/process/reasoning text. The All-sessions button escalates to
-        // the full-content panel search.
-        includeSubagents: false, content: 'final', order: 'newest'};
+        // The bar searches the conversation as it is read: the final model
+        // replies of THIS conversation plus the user's own inputs — no
+        // subagent sessions, no tool/process/reasoning text. The
+        // All-sessions button escalates to the full-content panel search.
+        includeSubagents: false, content: 'conversation', order: 'newest'};
     }
     // Escalation keeps the query and match options but widens the scope to all
-    // sessions with all content, so anything the bar skipped (user inputs,
-    // tool/process text, subagents) becomes searchable in the panel.
+    // sessions with all content, so anything the bar skipped (tool/process
+    // text, subagents) becomes searchable in the panel.
     function escalateFind(stored, spec) {
       stored.query = spec.query;
       stored.matchCase = Boolean(spec.matchCase);
@@ -625,10 +625,11 @@ window.__ModuleLoader__.load({
             renderFactorySlot('conversation.content', {variant: 'embedded', phase: 'active', hero: false})));
         }
         // A VS Code-style floating find bar over the conversation. Search is
-        // live and scoped to this conversation's final model replies: typing
-        // only paints what is already rendered, Enter/↓ jumps to the newest
-        // match and then walks to older ones, Shift+Enter/↑ walks to newer
-        // ones, and one button escalates the query to the all-sessions panel.
+        // live and scoped to this conversation as it is read: the final model
+        // replies plus the user's own inputs. Typing only paints what is
+        // already rendered, Enter/↓ jumps to the newest match and then walks
+        // to older ones, Shift+Enter/↑ walks to newer ones, and one button
+        // escalates the query to the all-sessions panel.
         function FindBar({sessionId, useChat}) {
           React.useSyncExternalStore(fn => ctx.locale.subscribe(fn), () => ctx.locale.getSnapshot());
           const intent = React.useSyncExternalStore(fn => {highlightListeners.add(fn); return () => highlightListeners.delete(fn);}, () => highlightIntent);
@@ -640,6 +641,12 @@ window.__ModuleLoader__.load({
           const [occurrence, setOccurrence] = React.useState(0);
           const [paint, setPaint] = React.useState('');
           const committed = React.useRef(null);
+          // A step pressed while the request is still loading, and the last
+          // paint report for the committed match, live outside render state:
+          // Enter must never be silently dropped, and the stall check reads
+          // the latest report without re-rendering for it.
+          const pending = React.useRef(null);
+          const paintRef = React.useRef(null);
           const input = React.useRef(null);
           const draft = React.useMemo(() => ({query, fuzzy: 'off', matchCase: modes.matchCase, wholeWord: modes.wholeWord, useRegex: modes.useRegex}), [query, modes]);
           const draftKey = JSON.stringify(draft);
@@ -663,7 +670,7 @@ window.__ModuleLoader__.load({
             const reported = page ? Number(page.totalOccurrences) : 0;
             return reported >= loaded && reported > 0 ? reported : (total || loaded);
           }, [occurrenceCounts, page, total]);
-          React.useEffect(() => {setIndex(0); setStepped(false); setOccurrence(0);}, [draftKey]);
+          React.useEffect(() => {setIndex(0); setStepped(false); setOccurrence(0); pending.current = null; paintRef.current = null;}, [draftKey]);
           React.useEffect(() => {
             const refocus = () => {input.current?.focus(); input.current?.select();};
             findFocusListeners.add(refocus);
@@ -699,19 +706,41 @@ window.__ModuleLoader__.load({
           // to a newer one (visually down, toward the latest messages).
           // Only stepping older can run past the loaded pages.
           const step = direction => {
-            if (!matches.length) return;
+            if (!query.trim()) return;
+            // A press while the request is still loading is remembered and
+            // replayed when its page lands, instead of being dropped.
+            if (!matches.length) {
+              if (busy || !page) pending.current = direction;
+              return;
+            }
             if (!stepped) {setIndex(0); setOccurrence(0); setStepped(true);}
             else {
               // Stepping is occurrence-level: within a message first, then to
               // the adjacent message, so a reply with four matches is four
-              // steps, like a browser find bar.
-              const next = stepFindOccurrence(index, occurrence, occurrenceCounts, direction, Boolean(page?.nextCursor));
+              // steps, like a browser find bar. The server counts
+              // whole-document occurrences, but the rendered text can show
+              // fewer (a query matching only a markdown link's URL paints
+              // nothing); when the last press did not move the orange, skip
+              // the message's remaining unpaintable occurrences in one press.
+              const painted = paintRef.current;
+              const current = matches[index];
+              const stalled = painted && current && painted.seq === Number(current.seq) &&
+                painted.count >= 0 && occurrence >= painted.count && painted.count < (occurrenceCounts[index] || 1);
+              const next = stepFindOccurrence(index, stalled ? (direction > 0 ? Math.max(0, (occurrenceCounts[index] || 1) - 1) : 0) : occurrence, occurrenceCounts, direction, Boolean(page?.nextCursor));
               if (!next) return;
-              if (next.more) {more(); return;}
+              if (next.more) {more(); pending.current = direction; return;}
               setIndex(next.index); setOccurrence(next.occurrence);
             }
             input.current?.focus();
           };
+          const stepRef = React.useRef(step); stepRef.current = step;
+          // Replay a remembered press once the awaited page lands.
+          React.useEffect(() => {
+            if (pending.current == null || busy || !page) return;
+            const direction = pending.current;
+            pending.current = null;
+            stepRef.current(direction);
+          }, [page, busy]);
           const escalate = () => {
             escalateFind(stored, draftRef.current);
             clearHighlights();
@@ -726,6 +755,7 @@ window.__ModuleLoader__.load({
           // The count line already covers the no-match case; only surface
           // actionable paint warnings (limits, zero-width, failures) here.
           const paintNote = !query.trim() ? '' : paint && paint !== t('highlightReady') && paint !== t('highlighting') && paint !== t('highlightEmpty') ? paint : '';
+          const handlePaint = React.useCallback(info => {paintRef.current = info;}, []);
           return h('div', {className: 'dss-find-bar', 'data-dss-highlight-ui': '', role: 'search', 'aria-label': t('findBarLabel')},
             h('input', {ref: input, type: 'search', value: query, maxLength: 1024, placeholder: t('findPlaceholder'), 'aria-label': t('findBarLabel'),
               onKeyDown: event => {
@@ -746,7 +776,7 @@ window.__ModuleLoader__.load({
             h('button', {type: 'button', title: t('findAll'), 'aria-label': t('findAll'), onClick: escalate}, t('findAllShort')),
             h('button', {type: 'button', className: 'dss-find-close', title: t('clearHighlights'), 'aria-label': t('clearHighlights'), onClick: clearHighlights}, '×'),
             (error || paintNote) && h('span', {className: 'dss-find-status', role: error ? 'alert' : 'status'}, error || paintNote),
-            h(ConversationHighlights, {sessionId, useChat, onStatus: setPaint, matchSeqs}));
+            h(ConversationHighlights, {sessionId, useChat, onStatus: setPaint, onPaint: handlePaint, matchSeqs}));
         }
         // Read only our owned subtree; CSS Custom Highlights paint DOM Ranges
         // without inserting mark tags into React's tree or changing saved text.
@@ -791,7 +821,7 @@ window.__ModuleLoader__.load({
           range.setStart(first.node, start - first.start); range.setEnd(last.node, end - last.start);
           return range;
         }
-        function ConversationHighlights({sessionId, useChat, onStatus, matchSeqs}) {
+        function ConversationHighlights({sessionId, useChat, onStatus, onPaint, matchSeqs}) {
           const chat = useChat(snapshot => snapshot);
           const chatRef = React.useRef(chat); chatRef.current = chat;
           React.useSyncExternalStore(fn => ctx.locale.subscribe(fn), () => ctx.locale.getSnapshot());
@@ -820,9 +850,9 @@ window.__ModuleLoader__.load({
               return [...container.querySelectorAll('[data-chat-node-key]')].filter(row => keys.has(row.getAttribute('data-chat-node-key')));
             };
             // Find mode passes the current result page's event seqs: paint
-            // only rows the search actually matched, so the bar's final-only
-            // matches never paint look-alike text in tool bodies or user
-            // inputs. Panel jumps pass no list and keep the whole transcript.
+            // only rows the search actually matched, so the bar's
+            // conversation matches never paint look-alike text in tool
+            // bodies. Panel jumps pass no list and keep the whole transcript.
             const matchRows = () => {
               if (!matchSeqs) return null;
               if (!matchSeqs.length) return [];
@@ -916,6 +946,11 @@ window.__ModuleLoader__.load({
                   scrollRange(selectedRange);
                 } else registry.delete('dss-conversation-match-current');
                 const limited = snapshot.truncated || value.truncated || count >= 2048 || value.items?.some(item => item.rangesTruncated);
+                // Report what the page actually painted for the selected
+                // message: the bar's stall check uses it to skip occurrences
+                // the rendered text cannot show (markdown URLs and the like)
+                // instead of stepping through invisible positions.
+                if (onPaint && Number.isSafeInteger(active.seq)) onPaint({seq: active.seq, count: limited ? -1 : targets.length});
                 setStatus({intent: active, key: Number.isSafeInteger(active.seq) && !selectedRange && !landed ? 'highlightTargetHidden' : limited ? 'highlightLimited' : zeroWidth ? 'highlightZeroWidth' : count ? 'highlightReady' : 'highlightEmpty', limited});
               } catch (error) {
                 if (!disposed && !signal.aborted && current === generation) {clearPaint(); setStatus({intent: active, key: 'highlightFailed', error: error.message});}

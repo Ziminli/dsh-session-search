@@ -1,7 +1,7 @@
 import {createHash} from 'node:crypto';
 import {Script} from 'node:vm';
-import {catalog, finalDocuments, processDocuments, LIMIT} from './session-catalog.js';
-export {catalog, workspaceCatalog, finalDocuments, processDocuments, workspaceSnapshot, LIMIT, UNGROUPED_WORKSPACE_ID} from './session-catalog.js';
+import {catalog, finalDocuments, conversationDocuments, processDocuments, LIMIT} from './session-catalog.js';
+export {catalog, workspaceCatalog, finalDocuments, conversationDocuments, processDocuments, workspaceSnapshot, LIMIT, UNGROUPED_WORKSPACE_ID} from './session-catalog.js';
 
 export const MATCH_TIMEOUT_MS = 100;
 export const MAX_SNIPPET = 640;
@@ -461,7 +461,7 @@ export async function search(services, input, signal = new AbortController().sig
   const includeSubagents = flag(input.includeSubagents, 'includeSubagents');
   const includeArchived = flag(input.includeArchived, 'includeArchived');
   const {matchCase, wholeWord, useRegex, fuzzy} = matchOptions(input);
-  const content = choice(input.content, 'final', ['final', 'all'], 'content mode');
+  const content = choice(input.content, 'final', ['final', 'conversation', 'all'], 'content mode');
   const order = choice(input.order, 'newest', ['newest', 'oldest'], 'result order');
   // Occurrence counting powers the find bar's per-occurrence counter. It is
   // exact-matcher only: a fuzzy hit's word edits have no well-defined count.
@@ -540,7 +540,7 @@ export async function search(services, input, signal = new AbortController().sig
         if (scannedChars > scanMaxChars) {scanTruncated = true; break;}
         const observation = await services.sessionQuery.observeSession(row.sessionId, {signal, projectionMode: 'none'});
         try {
-          projected = (content === 'final' ? finalDocuments : processDocuments)(observation.events, row.sessionId);
+          projected = (content === 'final' ? finalDocuments : content === 'conversation' ? conversationDocuments : processDocuments)(observation.events, row.sessionId);
           // Cached documents are independent of the observation's lifetime.
           if (cache) cache.record(row, content, observation, projected);
         } finally {observation[Symbol.dispose]();}

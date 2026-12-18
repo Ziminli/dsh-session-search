@@ -230,7 +230,7 @@ test('occurrence positions count every matching word in conversation order', () 
   assert.equal(occurrencePosition(9, 9, [2], 2), 1, 'Out-of-range input clamps to the first occurrence');
 });
 
-test('the find bar searches exactly one conversation, newest first, final replies only', () => {
+test('the find bar searches exactly one conversation, newest first, final replies plus the user\'s inputs', () => {
   assert.deepEqual(findRequest('conversation-7', {query: 'market', matchCase: true, wholeWord: false, useRegex: true}), {
     action: 'search',
     sessionIds: ['conversation-7'],
@@ -241,9 +241,9 @@ test('the find bar searches exactly one conversation, newest first, final replie
     fuzzy: 'off',
     countOccurrences: true,
     includeSubagents: false,
-    content: 'final',
+    content: 'conversation',
     order: 'newest'
-  }, 'Newest first and final-only: the first jump lands in the rendered tail and matches model final replies, not tool/process or subagent text');
+  }, 'Newest first: the first jump lands in the rendered tail and matches model final replies plus the user\'s own inputs, not tool/process or subagent text');
   assert.equal(findRequest('conversation-7', {query: 'market', fuzzy: 'typo'}).fuzzy, 'typo', 'An explicit fuzzy mode travels with the bar query');
   assert.equal(findRequest('conversation-7', {query: 'market', fuzzy: 'typo'}).countOccurrences, undefined, 'Occurrence counting is exact-mode only: fuzzy word edits have no well-defined count');
 });
@@ -284,7 +284,7 @@ test('the find bar commits only fresh jumps, skips IME composition and never rem
   assert.match(bar, /committed\.current === draftKey && active\.seq === seq/);
   assert.match(bar, /const seq = stepped \? hit\.seq : null;/, 'While only typing the committed intent has no seq, so the scan paints without jumping');
   assert.match(bar, /if \(!stepped\) \{setIndex\(0\); setOccurrence\(0\); setStepped\(true\);\}/, 'The first Enter jumps to the newest match instead of stepping past it');
-  assert.match(bar, /React\.useEffect\(\(\) => \{setIndex\(0\); setStepped\(false\); setOccurrence\(0\);\}, \[draftKey\]\)/, 'A new draft resets stepping so typing never auto-jumps');
+  assert.match(bar, /React\.useEffect\(\(\) => \{setIndex\(0\); setStepped\(false\); setOccurrence\(0\); pending\.current = null; paintRef\.current = null;\}, \[draftKey\]\)/, 'A new draft resets stepping and forgets queued presses or paint info so typing never auto-jumps');
   assert.match(bar, /\.\.\.\(seq != null \? \{occurrence: place\} : \{\}\)/, 'Only a committed jump carries an occurrence; a typing intent stays occurrence-free');
   assert.match(bar, /event\.nativeEvent\.isComposing \|\| event\.nativeEvent\.keyCode === 229/);
   assert.match(source, /const find = intent\?\.mode === 'find' && intent\.sessionId === sessionId;/);
@@ -296,7 +296,7 @@ test('Enter and the arrow buttons follow the common find-bar direction conventio
   assert.match(bar, /findPrevious'\), 'aria-label': t\('findPrevious'\), disabled: !matches\.length, onClick: \(\) => step\(1\)\}, '↑'\)/, 'The up arrow steps up to earlier matches');
   assert.match(bar, /findNext'\), 'aria-label': t\('findNext'\), disabled: !matches\.length, onClick: \(\) => step\(-1\)\}, '↓'\)/, 'The down arrow steps down to newer matches');
   assert.match(bar, /occurrencePosition\(index, occurrence, occurrenceCounts, occurrenceAll\)/, 'The counter reports the occurrence position in conversation order, like a browser find bar');
-  assert.match(bar, /if \(next\.more\) \{more\(\); return;\}/, 'Only stepping older (up) past the loaded occurrences triggers loading more');
+  assert.match(bar, /if \(next\.more\) \{more\(\); pending\.current = direction; return;\}/, 'Only stepping older (up) past the loaded occurrences triggers loading more, and the press replays once the page lands');
 });
 
 test('the paint scan spends the budget on the matched rows, in view while typing', () => {
@@ -310,10 +310,26 @@ test('the paint scan spends the budget on the matched rows, in view while typing
   assert.match(source, /paint !== t\('highlightEmpty'\)/, 'The count line already covers the no-match case; no contradictory paint note');
   const bar = source.slice(source.indexOf('        function FindBar('), source.indexOf('        function ConversationHighlights('));
   assert.match(bar, /const matchSeqs = React\.useMemo\(\(\) => matchSeqKey \? matchSeqKey\.split\(','\)\.map\(Number\) : \[\], \[matchSeqKey\]\);/, 'The result page seqs flow into the highlight scope, memoized on a stable key');
-  assert.match(bar, /h\(ConversationHighlights, \{sessionId, useChat, onStatus: setPaint, matchSeqs\}\)/);
+  assert.match(bar, /h\(ConversationHighlights, \{sessionId, useChat, onStatus: setPaint, onPaint: handlePaint, matchSeqs\}\)/);
   assert.match(highlights, /const targets = \[\];/, 'Ranges inside the target rows are collected in document order');
   assert.match(highlights, /registry\.set\('dss-conversation-match-current', current\)/, 'The committed occurrence paints as the current match over the shared yellow background');
   assert.match(highlights, /Number\.isSafeInteger\(active\.occurrence\) \? active\.occurrence : 0/, 'Panel jump intents without an occurrence treat the first range as current');
   assert.match(highlights, /const clearPaint = \(\) => \{registry\.delete\('dss-conversation-match'\); registry\.delete\('dss-conversation-match-current'\);\};/);
   assert.match(source, /highlights\?\.delete\('dss-conversation-match'\); window\.CSS\?\.highlights\?\.delete\('dss-conversation-match-current'\);/, 'The escape cleanup clears both highlight layers');
+});
+
+test('Enter while the page is still loading is replayed when it lands', () => {
+  const bar = source.slice(source.indexOf('        function FindBar('), source.indexOf('        function ConversationHighlights('));
+  assert.match(bar, /if \(!query\.trim\(\)\) return;/, 'A blank query never queues a step');
+  assert.match(bar, /if \(!matches\.length\) \{\s*if \(busy \|\| !page\) pending\.current = direction;\s*return;\s*\}/, 'A press during loading or debounce is remembered, not dropped');
+  assert.match(bar, /React\.useEffect\(\(\) => \{\s*if \(pending\.current == null \|\| busy \|\| !page\) return;\s*const direction = pending\.current;\s*pending\.current = null;\s*stepRef\.current\(direction\);\s*\}, \[page, busy\]\)/, 'The remembered press replays exactly once when the awaited page lands');
+});
+
+test('a stalled counter skips its message\'s unpaintable occurrences in one press', () => {
+  const bar = source.slice(source.indexOf('        function FindBar('), source.indexOf('        function ConversationHighlights('));
+  assert.match(bar, /const handlePaint = React\.useCallback\(info => \{paintRef\.current = info;\}, \[\]\)/, 'Paint reports land in a ref without re-rendering the bar');
+  assert.match(bar, /const stalled = painted && current && painted\.seq === Number\(current\.seq\) &&\s*painted\.count >= 0 && occurrence >= painted\.count && painted\.count < \(occurrenceCounts\[index\] \|\| 1\)/);
+  assert.match(bar, /stalled \? \(direction > 0 \? Math\.max\(0, \(occurrenceCounts\[index\] \|\| 1\) - 1\) : 0\) : occurrence/);
+  const highlights = source.slice(source.indexOf('        function ConversationHighlights('), source.indexOf('        function openHighlightedConversation('));
+  assert.match(highlights, /if \(onPaint && Number\.isSafeInteger\(active\.seq\)\) onPaint\(\{seq: active\.seq, count: limited \? -1 : targets\.length\}\)/, 'The scan reports the painted-occurrence count so the bar can skip what the rendered text cannot show');
 });

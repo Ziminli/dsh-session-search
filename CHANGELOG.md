@@ -4,6 +4,12 @@ All package version changes must have an entry here before release. Entries are 
 
 Versions 1.2.0–1.2.2 were initially installed only locally and their changes first reached GitHub in **1.2.3**. They are now backfilled as separate historical tags/releases from recovered development snapshots; the existing 1.2.3 tag is unchanged. Each 1.3.x version also has its own tag and release. Earlier private-bundle version numbers are not public-package releases. / 1.2.0–1.2.2 最初仅在本地安装，其改动首次随 **1.2.3** 上传 GitHub；现已从开发快照恢复并补发独立历史标签与 Release，原 1.2.3 标签保持不变。1.3.x 各版本也分别发布，不合并成单一版本。更早的私有包版本号不属于本公开包的发布历史。
 
+## [1.6.0] - 2026-12-18
+
+### Fixed / 修复
+- Issue #6a: pressing **Enter** while the find bar was still loading its next page of matches did nothing. The press is now queued and replays automatically once the page lands, so stepping through a long conversation never stalls. / 问题 #6a：查找栏仍在加载下一页匹配时按回车无效。现在该按键会先排队、页面落地后自动续跳，长会话中逐词跳转不再卡住。
+- Issue #6b: the in-conversation find bar searched only the final model replies of the conversation. It now also searches your own inputs — the user and steering messages you typed in that conversation — matching what the Chat view renders as input rows; injected context, replacement copies and unmarked intermediate events stay excluded. A message whose rendered text cannot show every counted occurrence (a query matching only a markdown link's URL, for example) yields its invisible positions in one press. / 问题 #6b：会话内查找栏此前只搜索该会话的最终模型回复。现在同时搜索你自己的输入——你在该会话中输入的用户消息与转向消息——与 Chat 视图渲染的输入行一致；注入上下文、替换副本与未标记的中间事件仍不参与。某条消息的渲染文本无法显示全部计数时（例如查询只命中 Markdown 链接的 URL），一次按键即越过该消息所有不可见位置。
+
 ## [1.5.0] - 2026-12-15
 
 ### Added / 新增

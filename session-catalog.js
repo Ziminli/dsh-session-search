@@ -121,6 +121,20 @@ export function finalDocuments(events, sessionId) {
   }
   return documents;
 }
+// The find bar reads the conversation as the Chat renders it: the final
+// model replies plus the user's own inputs. Chat anchors an input row at
+// the `user/message` event itself, and only append-surface events with a
+// human `source.kind` project as inputs; replacement copies, injected
+// context and replayed turns stay model-only and are skipped here too.
+export function conversationDocuments(events, sessionId) {
+  const documents = finalDocuments(events, sessionId);
+  for (const event of events) {
+    if (event.type !== 'user/message' || event.surfaceOp !== 'append' || event.data.source?.kind !== 'user') continue;
+    const text = (event.data.content || []).filter(block => block.type === 'text').map(block => block.text).join('\n').trim();
+    if (text) documents.push({sessionId, seq: event.seq, time: event.time, type: event.type, text});
+  }
+  return documents;
+}
 export function processDocuments(events, sessionId) {
   const blockText = blocks => (blocks || []).flatMap(block => {
     if (block.type === 'text' || block.type === 'reasoning') return [block.text];

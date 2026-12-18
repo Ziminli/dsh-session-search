@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {EventEmitter} from 'node:events';
 import {performance} from 'node:perf_hooks';
 import {createHash} from 'node:crypto';
-import {search, workspaceCatalog, UNGROUPED_WORKSPACE_ID, finalDocuments, processDocuments, LIMIT, MATCH_TIMEOUT_MS, MAX_SNIPPET, MAX_RANGES, createSessionCache} from './search.js';
+import {search, workspaceCatalog, UNGROUPED_WORKSPACE_ID, finalDocuments, conversationDocuments, processDocuments, LIMIT, MATCH_TIMEOUT_MS, MAX_SNIPPET, MAX_RANGES, createSessionCache} from './search.js';
 import {apply} from './index.js';
 const text = text => ({type: 'text', text});
 const event = (type, seq, data, time = seq) => ({type, seq, time, data});
@@ -160,10 +160,26 @@ test('final projection selects only final successful text response and all prese
     event('turn/end', 10, {turn: 3, reason: {kind: 'aborted'}}),
     event('turn/start', 11, {turn: 4}), event('assistant/message', 12, {turn: 4, message: {content: [text('unfinished needle')]}})];
   assert.deepEqual(finalDocuments(events, 's').map(doc => doc.text), ['final reply']);
+  // The find bar's conversation projection mirrors the Chat's anchors: the
+  // same final replies plus the user's own inputs (append-surface, human
+  // source). Replacement copies, injected context and unmarked replay
+  // events stay model-only and never jump.
+  const input = (seq, time, source, surfaceOp = 'append') => ({...event('user/message', seq, {content: [text('typed needle')], source}, time), surfaceOp});
+  const conversation = [input(0, 5, {kind: 'user'}),
+    event('turn/start', 1, {turn: 1}), event('assistant/message', 2, {turn: 1, message: {content: [text('final reply')]}}, 10),
+    event('turn/end', 3, {turn: 1, reason: {kind: 'completed'}}),
+    input(4, 15, {kind: 'injected'}), input(5, 20, {kind: 'user'}, {op: 'replace', startSeq: 0, endSeq: 3}),
+    event('user/message', 6, {content: [text('unmarked needle')]}, 25)];
+  assert.deepEqual(conversationDocuments(conversation, 's').map(doc => [doc.text, doc.seq]), [['final reply', 2], ['typed needle', 0]]);
+  const cf = fixture(undefined, {s: conversation});
+  assert.equal((await search(cf, {query: 'needle', content: 'conversation'})).total, 1);
+  assert.equal((await search(cf, {query: 'needle', content: 'final'})).total, 0);
+  assert.equal((await search(cf, {query: 'needle', content: 'all'})).total, 4);
   const f = fixture(undefined, {s: events});
   assert.equal((await search(f, {query: 'needle'})).total, 0);
+  assert.equal((await search(f, {query: 'needle', content: 'conversation'})).total, 0, 'Unmarked fixture user events are not append-surface, so only final replies are searched');
   assert.equal((await search(f, {query: 'needle', content: 'all'})).total, 6);
-  assert.equal(f.state.disposed, 2);
+  assert.equal(f.state.disposed, 3);
   assert.deepEqual(processDocuments([event('assistant/attempt', 1, {stream: [{type: 'reasoning-chunks', texts: ['attempt reasoning']}]}), event('tool/call', 2, {name: 'run', arguments: 'args'}), event('tool/result', 3, {message: {content: [text('result')]}})], 's').map(d => d.text), ['attempt reasoning', 'run\nargs', 'result']);
 });
 test('global search no longer groups: sidebar two documents equal all-scope two documents', async () => {

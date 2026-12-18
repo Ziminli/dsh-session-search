@@ -92,20 +92,24 @@ test('invalid plural arrays, entries, limits, and singular/plural ambiguity fail
   }
 });
 
-test('message timestamps are after-inclusive and before-exclusive in final and all projections', async () => {
+test('message timestamps are after-inclusive and before-exclusive in final, conversation and all projections', async () => {
   const logs = {s: [-1, 0, 9, 10, 19, 20, 21].flatMap((time, i) => turn(i + 1, 'needle', time))};
-  logs.s.push(event('user/message', 100, {content: [text('needle user')]}, 10), event('tool/result', 101, {message: {content: [text('needle tool')]}}, 20));
+  logs.s.push({...event('user/message', 100, {content: [text('needle user')], source: {kind: 'user'}}, 10), surfaceOp: 'append'}, event('tool/result', 101, {message: {content: [text('needle tool')]}}, 20));
   const f = fixture(undefined, logs);
-  for (const content of ['final', 'all']) {
+  for (const content of ['final', 'conversation', 'all']) {
     const result = await search(f, {query: 'needle', after: '10', before: 20, content, order: 'oldest'});
     assert.deepEqual(result.items.map(x => x.time), content === 'final' ? [10, 19] : [10, 10, 19]);
     assert.equal(result.after, 10); assert.equal(result.before, 20);
     const after = await search(f, {query: 'needle', after: 20, content});
-    assert.deepEqual(after.items.map(x => x.time), content === 'final' ? [21, 20] : [21, 20, 20]);
+    assert.deepEqual(after.items.map(x => x.time), content === 'all' ? [21, 20, 20] : [21, 20]);
     assert.equal(after.before, null);
     const before = await search(f, {query: 'needle', before: '0', content});
     assert.deepEqual(before.items.map(x => x.time), [-1]); assert.equal(before.after, null);
   }
+  // The conversation projection carries the user's inputs but no tool text.
+  assert.equal((await search(f, {query: 'needle user', content: 'conversation'})).total, 1);
+  assert.equal((await search(f, {query: 'needle tool', content: 'conversation'})).total, 0);
+  assert.equal((await search(f, {query: 'needle user', content: 'final'})).total, 0);
   // Completion lies outside the selected range, but the final message is inside.
   const events = turn(1, 'needle', 1000); events[0].time = -1000; events[2].time = 9999;
   assert.equal((await search(fixture(undefined, {s: events}), {query: 'needle', after: 1000, before: 1001})).total, 1);
